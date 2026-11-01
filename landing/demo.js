@@ -298,6 +298,9 @@
   });
   const installTabs = [...document.querySelectorAll('.install-tabs [role="tab"]')];
   const copyInstall = document.getElementById("copy-install");
+  const copyStatus = document.getElementById("copy-status");
+  const visibleCommands = () =>
+    document.querySelector(".install-panel:not([hidden]) [data-install-commands]");
   function selectInstallTab(selected) {
     installTabs.forEach((tab) => {
       const active = tab === selected;
@@ -305,9 +308,9 @@
       tab.tabIndex = active ? 0 : -1;
       document.getElementById(tab.getAttribute("aria-controls")).hidden = !active;
     });
-    copyInstall.hidden = selected.id !== "install-arch-tab";
+    copyInstall.hidden = !visibleCommands();
     copyInstall.textContent = "Copy";
-    document.getElementById("copy-status").textContent = "";
+    copyStatus.textContent = "";
   }
   installTabs.forEach((tab, index) => {
     tab.addEventListener("click", () => selectInstallTab(tab));
@@ -324,20 +327,18 @@
       installTabs[next].focus();
     });
   });
-  document
-    .getElementById("copy-install")
-    .addEventListener("click", async (event) => {
-      const status = document.getElementById("copy-status");
-      const button = event.currentTarget;
-      try {
-        await navigator.clipboard.writeText(
-          document.getElementById("install-commands").textContent,
-        );
-        button.textContent = "Copied";
-        status.textContent = "Commands copied to your clipboard.";
-      } catch {
-        status.textContent = "Select and copy the commands above.";
-      }
-    });
+  copyInstall.addEventListener("click", async () => {
+    const commands = visibleCommands();
+    if (!commands) return;
+    try {
+      await navigator.clipboard.writeText(commands.textContent);
+      if (visibleCommands() !== commands) return;
+      copyInstall.textContent = "Copied";
+      copyStatus.textContent = "Commands copied.";
+    } catch {
+      if (visibleCommands() === commands)
+        copyStatus.textContent = "Select and copy the commands above.";
+    }
+  });
   renderFiles();
 })();

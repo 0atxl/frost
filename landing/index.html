@@ -17,8 +17,8 @@
       type="font/woff2"
       crossorigin
     />
-    <link rel="stylesheet" href="./styles.css?v=install-tabs-1" />
-    <script src="./demo.js?v=install-tabs-1" defer></script>
+    <link rel="stylesheet" href="./styles.css?v=install-npm-1" />
+    <script src="./demo.js?v=install-npm-1" defer></script>
     <script type="module" src="./page-vapour.js?v=preview-clear-1"></script>
     <script>
       window.va = window.va || function () {
@@ -362,10 +362,9 @@
             </div>
             <div id="install-arch" class="install-panel" role="tabpanel"
               aria-labelledby="install-arch-tab" tabindex="0">
-              <pre><code id="install-commands">yay -S frost
+              <pre><code data-install-commands>yay -S frost
 frost</code></pre>
               <p class="install-next">Open <code>localhost:4317</code></p>
-              <p class="copy-status" id="copy-status" aria-live="polite"></p>
             </div>
             <div id="install-linux" class="install-panel" role="tabpanel"
               aria-labelledby="install-linux-tab" tabindex="0" hidden>
@@ -373,6 +372,7 @@ frost</code></pre>
               <p class="install-unavailable">No public binary download is available right now.</p>
               <!-- release-download:end -->
             </div>
+            <p class="copy-status" id="copy-status" aria-live="polite"></p>
             <div class="install-guide">
               <a href="https://github.com/0atxl/frost/blob/main/docs/distribution.md">Installation guide &amp; requirements ↗</a>
             </div>

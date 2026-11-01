@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 // Build-only module; the website needs no application dependencies.
 // @ts-expect-error JavaScript build module has no TypeScript declarations.
-import { latestRelease, releaseHtml } from "../landing/release-data.mjs";
+import { latestRelease, publicNpmPackage, releaseHtml } from "../landing/release-data.mjs";
 
 const base = "https://github.com/0atxl/frost";
 const tag = "v0.1.0";
@@ -46,5 +46,29 @@ test("landing refuses drafts, prereleases, private repositories, incomplete asse
     assert.deepEqual(result.assets, []);
     assert(!JSON.stringify(result).includes("credential-must-not-appear"));
     assert(releaseHtml(downloadSlot, result).includes("No public binary download"));
+  }
+});
+
+test("Other Linux advertises the published npm CLI independently of the archive", async () => {
+  const metadata = {
+    name: "@0atxl/frost", version: "0.1.0", engines: { node: ">=22.13" },
+    repository: { url: "git+https://github.com/0atxl/frost.git" },
+    bin: { frost: "bin/frost.js" }, dist: { tarball: "https://registry.npmjs.org/@0atxl/frost/-/frost-0.1.0.tgz" },
+  };
+  const pkg = await publicNpmPackage(async () => Response.json(metadata));
+  assert.equal(pkg?.version, "0.1.0");
+  const archive = await latestRelease(fixture());
+  const noArchive = await latestRelease(fixture({ assets: [] }));
+  for (const release of [archive, noArchive]) {
+    const html = releaseHtml(downloadSlot, release, pkg);
+    assert(html.includes("npm install --global @0atxl/frost\nfrost"));
+    assert.equal(html.includes("Download Linux x64"), release.available);
+  }
+  for (const response of [new Response(null, { status: 404 }), Response.json({ ...metadata, deprecated: "retired" })]) {
+    const missing = await publicNpmPackage(async () => response);
+    assert.equal(missing, null);
+    const html = releaseHtml(downloadSlot, archive, missing);
+    assert(!html.includes("npm install"));
+    assert(html.includes("Download Linux x64"));
   }
 });

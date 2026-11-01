@@ -3,6 +3,23 @@ const repository = "0atxl/frost";
 const github = `https://github.com/${repository}`;
 const api = `https://api.github.com/repos/${repository}`;
 const stable = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const packageName = "@0atxl/frost";
+
+export async function publicNpmPackage(request = fetch) {
+  try {
+    const response = await request(`https://registry.npmjs.org/${encodeURIComponent(packageName)}/latest`, {
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!response.ok) return null;
+    const pkg = await response.json();
+    if (pkg.name !== packageName || !stable.test(`v${pkg.version}`) || pkg.deprecated ||
+        pkg.bin?.frost?.replace(/^\.\//, "") !== "bin/frost.js" ||
+        !pkg.dist?.tarball || pkg.repository?.url !== `git+${github}.git`) return null;
+    return { version: pkg.version, node: pkg.engines?.node };
+  } catch {
+    return null;
+  }
+}
 
 export async function latestRelease(request = fetch) {
   const unavailable = (reason) => ({
@@ -61,12 +78,23 @@ export async function latestRelease(request = fetch) {
 const escape = (value) => String(value).replace(/[&<>"']/g, (c) =>
   ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 
-export function releaseHtml(html, release) {
+export function releaseHtml(html, release, npmPackage = null) {
   const download = release.assets.find((asset) => asset.platform === "linux-x64");
-  const installation = release.available && download
-    ? `<div class="install-download"><a class="button primary" href="${escape(download.url)}">Download Linux x64</a>` +
+  const npmInstall = npmPackage
+    ? `<pre><code data-install-commands>npm install --global ${packageName}\nfrost</code></pre>` +
+      `<p class="install-next">${npmPackage.node ? `Node.js ${escape(npmPackage.node)} · ` : ""}` +
+      `<a href="https://www.npmjs.com/package/${packageName}">npm package v${escape(npmPackage.version)}</a></p>`
+    : "";
+  let archive = "";
+  if (release.available && download) {
+    archive = npmPackage
+      ? `<p class="install-alternative"><a href="${escape(download.url)}">Download Linux x64 archive</a> · ` +
+        `<a href="${escape(release.releaseUrl)}">v${escape(release.version)}</a></p>`
+      : `<div class="install-download"><a class="button primary" href="${escape(download.url)}">Download Linux x64</a>` +
       `<a class="install-version" href="${escape(release.releaseUrl)}" aria-label="Release notes for Frost ${escape(release.version)}">v${escape(release.version)}</a></div>` +
-      `<p class="install-platform">glibc 2.35+ · SSE4.2 · Node.js included</p>`
-    : '<p class="install-unavailable">No public binary download is available right now. See the guide for source installation.</p>';
+      `<p class="install-platform">glibc 2.35+ · SSE4.2 · Node.js included</p>`;
+  }
+  const installation = npmInstall + archive ||
+    '<p class="install-unavailable">No public binary download is available right now. See the guide for source installation.</p>';
   return html.replace(/<!-- release-download:start -->[\s\S]*?<!-- release-download:end -->/, () => installation);
 }
