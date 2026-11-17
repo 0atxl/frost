@@ -14,6 +14,9 @@ import { AppLock } from "./auth.js";
 import { Thumbnails } from "./thumbnails.js";
 import { DesktopFiles, desktop } from "./desktop.js";
 import { findFiles } from "./find.js";
+import { runArchive } from "./archives.js";
+import { OperationJobs } from "./progress.js";
+import { SpaceUsage } from "./space-usage.js";
 import type { Session } from "../shared/types.js";
 
 export interface AppOptions {
@@ -104,6 +107,8 @@ export async function createApp(options: AppOptions) {
   const lock = new AppLock(files.dataDir, () => thumbnails.clear());
   await lock.initialize();
   const desktopFiles = new DesktopFiles(files);
+  const operationJobs = new OperationJobs();
+  const spaceUsage = new SpaceUsage(files, lock);
   let searchJobs = 0;
   const server = createServer(async (req, res) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -372,6 +377,10 @@ export async function createApp(options: AppOptions) {
         }
         if (req.method === "POST") {
           const data = await body(req);
+          if (url.pathname === "/api/space-usage") {
+            await spaceUsage.stream(res, cookie, data);
+            return;
+          }
           if (url.pathname === "/api/auth/lock") {
             lock.lock();
             res.setHeader(
@@ -423,15 +432,54 @@ export async function createApp(options: AppOptions) {
             json(res, await files.rename(string(data.path), string(data.name)));
             return;
           }
+          if (url.pathname === "/api/operation-control") {
+            const action = data.action;
+            if (action !== "pause" && action !== "resume" && action !== "cancel")
+              throw new FileError("Unknown operation control.");
+            operationJobs.command(string(data.id), cookie, action);
+            json(res, { ok: true });
+            return;
+          }
+          if (url.pathname === "/api/compress") {
+            const inputs = paths(data.paths);
+            if (data.progress === true) {
+              await operationJobs.stream(res, lock, cookie, (report, control) =>
+                runArchive(files, "compress", inputs, report, control),
+              );
+              return;
+            }
+            const archive = await runArchive(files, "compress", inputs);
+            json(res, archive, 201);
+            return;
+          }
+          if (url.pathname === "/api/extract") {
+            const inputs = [string(data.path)];
+            if (data.progress === true) {
+              await operationJobs.stream(res, lock, cookie, (report, control) =>
+                runArchive(files, "extract", inputs, report, control),
+              );
+              return;
+            }
+            const folder = await runArchive(files, "extract", inputs);
+            json(res, folder, 201);
+            return;
+          }
           if (url.pathname === "/api/transfer") {
             if (data.mode !== "copy" && data.mode !== "move")
               throw new FileError("Choose copy or move.");
+            const inputs = paths(data.paths), destination = string(data.destination), mode = data.mode;
+            if (data.progress === true) {
+              await operationJobs.stream(res, lock, cookie, (report, control) =>
+                files.transfer(inputs, destination, mode, report, control),
+              );
+              return;
+            }
             json(
               res,
               await files.transfer(
-                paths(data.paths),
-                string(data.destination),
-                data.mode,
+                inputs,
+                destination,
+                mode,
               ),
             );
             return;

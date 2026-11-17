@@ -10,8 +10,11 @@ import type {
   DesktopApplication,
   FindResponse,
 } from "../../shared/types";
+import { OperationCanceled, type ControlAction, type OperationEvent, type OperationProgress } from "../../shared/progress";
+import type { UsageCursor, UsageEvent } from "../../shared/space-usage";
+export type OnProgress = (progress: OperationProgress, measuredAt: number) => void;
 let token = "";
-async function request<T>(url: string, options?: RequestInit): Promise<T> {
+async function responseFor(url: string, options?: RequestInit) {
   const response = await fetch(url, {
     credentials: "same-origin",
     ...options,
@@ -31,12 +34,87 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
     }));
     throw new Error(result.error || "The operation failed.");
   }
-  return response.json();
+  return response;
+}
+async function request<T>(url: string, options?: RequestInit): Promise<T> {
+  return (await responseFor(url, options)).json();
 }
 function post<T>(url: string, data: unknown) {
   return request<T>(url, { method: "POST", body: JSON.stringify(data) });
 }
+async function operation<T>(url: string, data: Record<string, unknown>, onProgress?: OnProgress): Promise<T> {
+  if (!onProgress) return post<T>(url, data);
+  const response = await responseFor(url, {
+    method: "POST",
+    body: JSON.stringify({ ...data, progress: true }),
+  });
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Operation updates are unavailable. Check the destination before retrying.");
+  const decoder = new TextDecoder();
+  let pending = "";
+  try {
+    while (true) {
+      let chunk: ReadableStreamReadResult<Uint8Array>;
+      try {
+        chunk = await reader.read();
+      } catch {
+        throw new Error("Connection lost. The operation may still be running. Check the destination before retrying.");
+      }
+      pending += decoder.decode(chunk.value, { stream: !chunk.done });
+      let newline: number;
+      while ((newline = pending.indexOf("\n")) !== -1) {
+        const line = pending.slice(0, newline);
+        pending = pending.slice(newline + 1);
+        if (!line) continue;
+        const event: OperationEvent<T> = JSON.parse(line);
+        if (event.type === "progress") onProgress(event.progress, event.measuredAt);
+        else if (event.type === "result") return event.result;
+        else if (event.type === "canceled") throw new OperationCanceled();
+        else throw new Error(event.error);
+      }
+      if (chunk.done)
+        throw new Error("The progress connection ended before a result arrived. Check the destination before retrying.");
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
 export const api = {
+  async spaceUsage(
+    input: { id: string; path: string; start: boolean; cursor?: UsageCursor },
+    signal: AbortSignal,
+    update: (event: UsageEvent) => void,
+  ) {
+    const response = await responseFor("/api/space-usage", {
+      method: "POST", body: JSON.stringify(input), signal,
+    });
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("Space usage updates are unavailable.");
+    const decoder = new TextDecoder();
+    let pending = "", received = false;
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        pending += decoder.decode(chunk.value, { stream: true });
+        let end: number;
+        while ((end = pending.indexOf("\n")) >= 0) {
+          const event: UsageEvent = JSON.parse(pending.slice(0, end));
+          pending = pending.slice(end + 1);
+          if (event.type === "error") throw new Error(event.error);
+          if (event.type === "folder") received = true;
+          update(event);
+        }
+      }
+      if (!received || input.start) throw new Error("The scan connection closed. Open space usage again.");
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  },
+  controlOperation: (id: string, action: ControlAction) =>
+    post<{ ok: boolean }>("/api/operation-control", { id, action }),
   lockStatus: () => request<LockStatus>("/api/auth/status"),
   unlock: (key: string, setup = false) =>
     post<LockStatus>("/api/auth/unlock", { key, setup }),
@@ -84,8 +162,12 @@ export const api = {
     post<FileEntry>("/api/folders", { parent, name }),
   rename: (path: string, name: string) =>
     post<FileEntry>("/api/rename", { path, name }),
-  transfer: (paths: string[], destination: string, mode: "copy" | "move") =>
-    post<OperationResult>("/api/transfer", { paths, destination, mode }),
+  compress: (paths: string[], onProgress?: OnProgress) =>
+    operation<Pick<FileEntry, "name" | "path">>("/api/compress", { paths }, onProgress),
+  extract: (path: string, onProgress?: OnProgress) =>
+    operation<Pick<FileEntry, "name" | "path">>("/api/extract", { path }, onProgress),
+  transfer: (paths: string[], destination: string, mode: "copy" | "move", onProgress?: OnProgress) =>
+    operation<OperationResult>("/api/transfer", { paths, destination, mode }, onProgress),
   trash: (paths: string[]) => post<OperationResult>("/api/trash", { paths }),
   listTrash: () => request<TrashEntry[]>("/api/trash"),
   restore: (id: string) => post<FileEntry>("/api/restore", { id }),

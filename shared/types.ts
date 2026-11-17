@@ -60,9 +60,12 @@ export interface TrashEntry {
   source?: "system" | "legacy";
 }
 export interface OperationResult {
+  canceled?: boolean;
   completed: string[];
   errors: { path: string; message: string }[];
   trashIds?: string[];
+  /** Copy errors can leave a newly created destination with partial contents. */
+  partialPaths?: string[];
 }
 export interface DesktopApplication {
   id: string;

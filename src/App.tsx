@@ -84,6 +84,11 @@ import { ChangeKey } from "./components/change-key";
 import { OpenWithSubmenu } from "./components/open-with";
 import { ViewOptions } from "./components/view-options";
 import { FindPanel } from "./components/find-panel";
+import { Operations } from "./lib/operations";
+import { OperationActivity, OperationDetails, OperationStatus } from "./components/operation-activity";
+import { SpaceUsagePane, UsageStatus } from "./components/space-usage";
+import { useSpaceUsage } from "./lib/use-space-usage";
+import type { UsageItem } from "../shared/space-usage";
 
 interface Pin {
   name: string;
@@ -106,6 +111,14 @@ const placeIcons: Record<string, typeof House> = {
   Projects: Folder,
 };
 
+function focusFileList() {
+  requestAnimationFrame(() => document.querySelector<HTMLElement>(".file-browser")?.focus({ preventScroll: true }));
+}
+
+function withinFolder(folder: string, target: string) {
+  return target === folder || target.startsWith(folder === "/" ? "/" : folder + "/");
+}
+
 export function App({
   onLock,
   idleMinutes,
@@ -115,6 +128,16 @@ export function App({
   idleMinutes: number;
   onIdleChange: (minutes: number) => Promise<void>;
 }) {
+  const [operations] = useState(() => new Operations());
+  const usage = useSpaceUsage();
+  const analyzing = !!usage.view;
+  const [revealPath, setRevealPath] = useState<string | null>(null);
+  const [revealedHiddenFolder, setRevealedHiddenFolder] = useState<string | null>(null);
+  const onRevealed = useCallback(() => setRevealPath(null), []);
+  useEffect(() => {
+    operations.activate();
+    return operations.dispose;
+  }, [operations]);
   const [devices, setDevices] = useState<Device[]>([]);
   const [deviceError, setDeviceError] = useState(false);
   const [purgeItems, setPurgeItems] = useState<TrashEntry[] | null>(null);
@@ -182,13 +205,16 @@ export function App({
     pathRef = useRef<HTMLInputElement>(null),
     searchRef = useRef<HTMLInputElement>(null),
     lastSelected = useRef<string | null>(null),
+    pendingSelection = useRef<{ path: string; name: string; reveal?: boolean } | null>(null),
     loadSequence = useRef(0);
   const currentPath = listing?.path || path;
+  const toolbarPath = usage.view?.path ?? currentPath;
+  const listHidden = hidden || revealedHiddenFolder === path || revealedHiddenFolder === currentPath;
   const crumbsRef = useRef<HTMLElement>(null);
   useEffect(() => {
     if (crumbsRef.current)
       crumbsRef.current.scrollLeft = crumbsRef.current.scrollWidth;
-  }, [currentPath, editingPath, showTrash]);
+  }, [toolbarPath, editingPath, showTrash]);
 
   useEffect(() => {
     let active = true;
@@ -252,27 +278,42 @@ export function App({
   useEffect(() => {
     if (!session || !path) return;
     const sequence = ++loadSequence.current,
-      controller = new AbortController();
+      controller = new AbortController(),
+      reveal = pendingSelection.current;
     setLoading(true);
     setError("");
     api
-      .list(path, hidden, controller.signal)
+      .list(path, listHidden, controller.signal)
       .then((data) => {
         if (sequence !== loadSequence.current) return;
         setListing(data);
-        setSelected(
-          (prev) =>
-            new Set(
-              [...prev].filter((p) =>
-                data.entries.some((entry) => entry.path === p),
+        if (reveal && pendingSelection.current === reveal)
+          pendingSelection.current = null;
+        if (reveal && data.entries.some((entry) => entry.path === reveal.path)) {
+          setSelected(new Set([reveal.path]));
+          lastSelected.current = reveal.path;
+          if (reveal.reveal) setRevealPath(reveal.path);
+          setQuery((filter) =>
+            reveal.name.toLocaleLowerCase().includes(filter.toLocaleLowerCase())
+              ? filter
+              : "",
+          );
+        } else {
+          if (reveal?.reveal) toast.error("This item is no longer in the folder.");
+          setSelected(
+            (prev) =>
+              new Set(
+                [...prev].filter((p) =>
+                  data.entries.some((entry) => entry.path === p),
+                ),
               ),
-            ),
-        );
+          );
+        }
         writeStorage("frost:last-path", data.path);
         setPathInput(data.path);
         document.title = `${data.path.split("/").pop() || "Files"} · Frost`;
         window.history.replaceState(
-          { frostIndex: navIndex },
+          { ...window.history.state, frostIndex: window.history.state?.frostIndex ?? navIndex },
           "",
           `?${new URLSearchParams({ path: data.path })}`,
         );
@@ -289,28 +330,39 @@ export function App({
     return () => controller.abort();
     // Navigation owns the browser history index; changing it alone should not refetch.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session, path, hidden, revision]);
+  }, [session, path, listHidden, revision]);
   useEffect(() => {
     const pop = (event: PopStateEvent) => {
       const next = new URLSearchParams(window.location.search).get("path");
       if (!next) return;
+      const root = event.state?.frostUsage;
+      if (typeof root === "string") usage.open(root);
+      else usage.close();
       setNavIndex(Number(event.state?.frostIndex) || 0);
+      setShowTrash(false);
+      setEditingPath(false);
+      if (listing && next === currentPath) {
+        if (!root) focusFileList();
+        return;
+      }
+      if (pendingSelection.current?.reveal) pendingSelection.current = null;
+      setRevealedHiddenFolder(null);
+      setRevealPath(null);
       setPath(next);
       setListing(null);
       setSelected(new Set());
       setQuery("");
-      setShowTrash(false);
     };
     window.addEventListener("popstate", pop);
     return () => window.removeEventListener("popstate", pop);
-  }, []);
+  }, [usage.close, usage.open, currentPath, listing]);
   useEffect(() => {
     const focus = () => {
-      if (!busy && !editDialog) setRevision((r) => r + 1);
+      if (!busy && !editDialog && !analyzing) setRevision((r) => r + 1);
     };
     window.addEventListener("focus", focus);
     return () => window.removeEventListener("focus", focus);
-  }, [busy, editDialog]);
+  }, [busy, editDialog, analyzing]);
   const loadTrash = useCallback(async () => {
     setTrashLoading(true);
     setTrashError("");
@@ -376,7 +428,12 @@ export function App({
   const go = useCallback(
     (destination: string) => {
       if (!destination.trim() || !session) return;
-      const next = destination.trim();
+      const next = destination.startsWith("/") ? destination : destination.trim();
+      const leavingUsage = !!window.history.state?.frostUsage;
+      usage.close();
+      if (pendingSelection.current?.reveal) pendingSelection.current = null;
+      setRevealPath(null);
+      setRevealedHiddenFolder(null);
       setShowTrash(false);
       setEditingPath(false);
       if (window.innerWidth <= 600) setSidebar(false);
@@ -388,15 +445,17 @@ export function App({
         next === currentPath ||
         next === shortenPath(currentPath, session.home)
       ) {
+        if (leavingUsage) window.history.back();
         setRevision((r) => r + 1);
         return;
       }
-      history.current = history.current.slice(0, navIndex + 1);
+      // Reveal and sidebar navigation consume the temporary analysis entry.
+      const index = leavingUsage ? navIndex : navIndex + 1;
+      history.current = history.current.slice(0, index);
       history.current.push(next);
-      const index = history.current.length - 1;
       setNavIndex(index);
       setNavLength(history.current.length);
-      window.history.pushState(
+      window.history[leavingUsage ? "replaceState" : "pushState"](
         { frostIndex: index },
         "",
         `?${new URLSearchParams({ path: next })}`,
@@ -405,7 +464,7 @@ export function App({
       setPath(next);
       setPathInput(next);
     },
-    [session, currentPath, navIndex],
+    [session, currentPath, navIndex, usage.close],
   );
   const visible = useMemo(
     () =>
@@ -418,6 +477,38 @@ export function App({
       ),
     [listing, query, sort, direction],
   );
+  function openSpaceUsage(root: string) {
+    const index = navIndex + 1;
+    history.current = [...history.current.slice(0, index), currentPath];
+    setNavIndex(index);
+    setNavLength(history.current.length);
+    window.history.pushState({ frostIndex: index, frostUsage: root }, "",
+      `?${new URLSearchParams({ path: currentPath })}`);
+    usage.open(root);
+  }
+  function showTrashFolder() {
+    if (window.history.state?.frostUsage)
+      window.history.replaceState({ frostIndex: navIndex }, "");
+    usage.close();
+    setShowTrash(true);
+  }
+  function returnToFiles() {
+    usage.close();
+    if (window.history.state?.frostUsage) window.history.back();
+    else focusFileList();
+  }
+  function revealUsageItem(item: UsageItem) {
+    if (!usage.view) return;
+    const parent = usage.view.path;
+    const target = (parent === "/" ? "" : parent) + "/" + item.name;
+    go(parent);
+    pendingSelection.current = { path: target, name: item.name, reveal: true };
+    if (!hidden && item.name.startsWith(".")) setRevealedHiddenFolder(parent);
+  }
+  function changeHidden(value: boolean) {
+    setRevealedHiddenFolder(null);
+    setHidden(value);
+  }
   const selectedFiles = useMemo(
     () => listing?.entries.filter((file) => selected.has(file.path)) || [],
     [listing, selected],
@@ -501,6 +592,7 @@ export function App({
     type: EditDialog["type"],
     files: FileEntry[] = selectedFiles,
   ) {
+    if (busy) return;
     if (
       type === "folder"
         ? listing?.readOnly
@@ -520,8 +612,14 @@ export function App({
     });
   }
   function handleAction(action: FileAction, files = selectedFiles) {
-    if (!files.length || busy || fileActionDisabled(action, files)) return;
+    if (!files.length || fileActionDisabled(action, files, listing?.readOnly, !!busy))
+      return;
     const file = files[0];
+    if (action === "space-usage") openSpaceUsage(file.path);
+    if (action === "compress" || action === "extract") {
+      void archive(action, files);
+      return;
+    }
     if (action === "pin") toggleFolderPin(file.path);
     if (action === "open") go(file.path);
     if (action === "preview") {
@@ -554,6 +652,28 @@ export function App({
     }
     if (action === "copy-path")
       void copyPath(files.map((f) => f.path).join("\n"));
+  }
+
+  async function archive(action: "compress" | "extract", files: FileEntry[]) {
+    setBusy(action === "compress" ? "Creating ZIP" : "Extracting archive");
+    const activity = operations.start(action, files.map((file) => file.path), currentPath);
+    try {
+      const result =
+        action === "compress"
+          ? await api.compress(files.map((file) => file.path), activity.onProgress)
+          : await api.extract(files[0].path, activity.onProgress);
+      pendingSelection.current = result;
+      const message = action === "compress"
+          ? `Created ${result.name}`
+          : `Extracted to ${result.name}/`;
+      if (!activity.finish(message)) toast.success(message);
+      refresh();
+    } catch (error) {
+      activity.fail(error);
+      refresh();
+    } finally {
+      setBusy("");
+    }
   }
 
   async function purgeTrash() {
@@ -644,27 +764,30 @@ export function App({
   async function paste() {
     if (!clipboard || busy || !listing || listing.readOnly) return;
     setBusy(clipboard.mode === "copy" ? "Copying files" : "Moving files");
+    const activity = operations.start(clipboard.mode, clipboard.files.map((file) => file.path), currentPath);
     try {
       const result = await api.transfer(
         clipboard.files.map((f) => f.path),
         currentPath,
         clipboard.mode,
+        activity.onProgress,
       );
-      report(result, clipboard.mode === "copy" ? "copied" : "moved");
+      const verb = clipboard.mode === "copy" ? "copied" : "moved";
+      if (!activity.finish(`${result.completed.length} ${verb}${result.errors.length ? `, ${result.errors.length} skipped` : ""}`, result))
+        report(result, verb);
       if (clipboard.mode === "move")
         setClipboard(
-          result.errors.length
+          result.errors.length || result.canceled
             ? {
                 ...clipboard,
-                files: clipboard.files.filter((file) =>
-                  result.errors.some((error) => error.path === file.path),
-                ),
+                files: clipboard.files.filter((file) => !result.completed.includes(file.path)),
               }
             : null,
         );
       refresh();
     } catch (e) {
-      toast.error((e as Error).message);
+      activity.fail(e);
+      refresh();
     } finally {
       setBusy("");
     }
@@ -673,6 +796,10 @@ export function App({
     event.preventDefault();
     if (!editDialog || busy) return;
     const dialog = editDialog;
+    const activity = dialog.type === "move"
+      ? operations.start("move", dialog.files.map((file) => file.path), dialog.value.trim())
+      : null;
+    if (activity) setEditDialog(null);
     setBusy(
       dialog.type === "trash"
         ? "Moving to Trash"
@@ -700,8 +827,10 @@ export function App({
           dialog.files.map((f) => f.path),
           dialog.value.trim(),
           "move",
+          activity!.onProgress,
         );
-        report(result, "moved");
+        if (!activity!.finish(`${result.completed.length} moved${result.errors.length ? `, ${result.errors.length} skipped` : ""}`, result))
+          report(result, "moved");
       }
       if (dialog.type === "trash") {
         const result = await api.trash(dialog.files.map((f) => f.path));
@@ -710,7 +839,8 @@ export function App({
       setEditDialog(null);
       refresh();
     } catch (e) {
-      setDialogError((e as Error).message);
+      if (activity) { activity.fail(e); refresh(); }
+      else setDialogError((e as Error).message);
     } finally {
       setBusy("");
     }
@@ -734,10 +864,18 @@ export function App({
         event.defaultPrevented
       )
         return;
-      if ((event.target as HTMLElement).closest('[role="menu"]')) return;
+      if ((event.target as HTMLElement).closest('[role="menu"],.operation-details')) return;
       const input = (event.target as HTMLElement).closest(
         "input,textarea,select,[contenteditable=true]",
       );
+      if (analyzing) {
+        if (event.key === "Escape" && !input) returnToFiles();
+        if (event.key === "/" && !input) {
+          event.preventDefault();
+          editPath();
+        }
+        return;
+      }
       if (event.key === "Escape" && !input) {
         if (quickLook) {
           setQuickLook(null);
@@ -774,7 +912,7 @@ export function App({
       }
       if (mod && event.shiftKey && event.code === "Period") {
         event.preventDefault();
-        setHidden((value) => !value);
+        changeHidden(!listHidden);
         return;
       }
       if (mod && event.key.toLowerCase() === "a") {
@@ -845,11 +983,11 @@ export function App({
 
   const title = showTrash
     ? "Trash"
-    : currentPath === session.home
+    : toolbarPath === session.home
       ? "Home"
-      : currentPath.split("/").filter(Boolean).pop() || "Files";
+      : toolbarPath.split("/").filter(Boolean).pop() || "Files";
   const editPath = () => {
-    setPathInput(currentPath);
+    setPathInput(toolbarPath);
     setShowTrash(false);
     setEditingPath(true);
     requestAnimationFrame(() => {
@@ -857,6 +995,12 @@ export function App({
       pathRef.current?.select();
     });
   };
+  function openCrumb(destination: string) {
+    const scan = usage.view;
+    if (scan && withinFolder(scan.root, destination))
+      usage.show(destination);
+    else go(destination);
+  }
   const modalTitle =
     editDialog?.type === "folder"
       ? "New folder"
@@ -895,10 +1039,10 @@ export function App({
                     key={place.path}
                     className={cn(
                       "nav-item",
-                      !showTrash && currentPath === place.path && "active",
+                      !showTrash && toolbarPath === place.path && "active",
                     )}
                     aria-current={
-                      !showTrash && currentPath === place.path
+                      !showTrash && toolbarPath === place.path
                         ? "page"
                         : undefined
                     }
@@ -918,7 +1062,7 @@ export function App({
                     key={pin.path}
                     className={cn(
                       "nav-item",
-                      !showTrash && currentPath === pin.path && "active",
+                      !showTrash && toolbarPath === pin.path && "active",
                     )}
                     onClick={() => go(pin.path)}
                     title={pin.path}
@@ -937,7 +1081,7 @@ export function App({
                     key={device.id}
                     className={cn(
                       "nav-item",
-                      !showTrash && device.path === currentPath && "active",
+                      !showTrash && device.path === toolbarPath && "active",
                     )}
                     disabled={!device.path}
                     title={
@@ -960,7 +1104,7 @@ export function App({
             <div className="sidebar-bottom">
               <button
                 className={cn("nav-item", showTrash && "active")}
-                onClick={() => setShowTrash(true)}
+                onClick={showTrashFolder}
               >
                 <Trash2 size={15} />
                 <span>Trash</span>
@@ -992,9 +1136,9 @@ export function App({
                 <Button
                   size="icon"
                   aria-label="Back"
-                  disabled={navIndex <= 0 && !showTrash}
+                  disabled={navIndex <= 0 && !showTrash && !analyzing}
                   onClick={() =>
-                    showTrash ? setShowTrash(false) : window.history.back()
+                    analyzing ? returnToFiles() : showTrash ? setShowTrash(false) : window.history.back()
                   }
                 >
                   <ChevronLeft />
@@ -1004,7 +1148,7 @@ export function App({
                 <Button
                   size="icon"
                   aria-label="Forward"
-                  disabled={navIndex >= navLength - 1 || showTrash}
+                  disabled={navIndex >= navLength - 1 || showTrash || analyzing}
                   onClick={() => window.history.forward()}
                 >
                   <ChevronRight />
@@ -1014,8 +1158,10 @@ export function App({
                 <Button
                   size="icon"
                   aria-label="Parent folder"
-                  disabled={!listing?.parent || showTrash}
-                  onClick={() => listing?.parent && go(listing.parent)}
+                  disabled={usage.view ? usage.view.path === usage.view.root : !listing?.parent || showTrash}
+                  onClick={() => usage.view
+                    ? usage.show(usage.view.path.slice(0, usage.view.path.lastIndexOf("/")) || "/")
+                    : listing?.parent && go(listing.parent)}
                 >
                   <ArrowUp />
                 </Button>
@@ -1044,7 +1190,7 @@ export function App({
                     if (event.key === "Escape") {
                       event.stopPropagation();
                       setEditingPath(false);
-                      setPathInput(currentPath);
+                      setPathInput(toolbarPath);
                     }
                   }}
                 />
@@ -1084,19 +1230,15 @@ export function App({
                   <span>Trash</span>
                 ) : (
                   (() => {
-                    const inHome =
-                      currentPath === session.home ||
-                      currentPath.startsWith(session.home + "/");
-                    const base = inHome ? session.home : "/";
-                    const parts = (
-                      inHome
-                        ? currentPath.slice(session.home.length)
-                        : currentPath
-                    )
+                    const scan = usage.view;
+                    const inHome = withinFolder(session.home, toolbarPath) &&
+                      (!scan || (withinFolder(session.home, scan.root) && withinFolder(session.root, session.home)));
+                    const base = inHome ? session.home : scan ? session.root : "/";
+                    const parts = (base === "/" ? toolbarPath : toolbarPath.slice(base.length))
                       .split("/")
                       .filter(Boolean);
                     const crumbs = [
-                      { label: inHome ? "Home" : "Filesystem", path: base },
+                      { label: inHome ? "Home" : base.split("/").pop() || "Filesystem", path: base },
                       ...parts.map((label, index) => ({
                         label,
                         path:
@@ -1116,13 +1258,13 @@ export function App({
                           }
                           title={
                             index === crumbs.length - 1
-                              ? `Edit path: ${currentPath}`
+                              ? `Edit path: ${toolbarPath}`
                               : crumb.path
                           }
                           onClick={() =>
                             index === crumbs.length - 1
                               ? editPath()
-                              : go(crumb.path)
+                              : openCrumb(crumb.path)
                           }
                         >
                           {crumb.label}
@@ -1134,7 +1276,7 @@ export function App({
               </nav>
             )}
             <div className="toolbar-actions">
-              {!showTrash && (
+              {!showTrash && !analyzing && (
                 <>
                   <Tip label="Find files or contents (Ctrl K)">
                     <Button
@@ -1181,7 +1323,7 @@ export function App({
                   >
                     {actionsPage === "main" ? (
                       <>
-                        {!showTrash && (
+                        {!showTrash && !analyzing && (
                           <>
                             <Dropdown.Item
                               className="menu-item"
@@ -1260,7 +1402,7 @@ export function App({
                         )}
                         <Dropdown.Item
                           className="menu-item"
-                          disabled={loading || !!busy}
+                          disabled={analyzing || loading || !!busy}
                           onSelect={refresh}
                         >
                           <RefreshCw size={15} />
@@ -1269,8 +1411,9 @@ export function App({
                         <Dropdown.Separator className="menu-separator" />
                         <Dropdown.CheckboxItem
                           className="menu-item"
-                          checked={hidden}
-                          onCheckedChange={setHidden}
+                          disabled={analyzing}
+                          checked={listHidden}
+                          onCheckedChange={changeHidden}
                         >
                           <Eye size={15} />
                           <span>Show hidden files</span>
@@ -1302,7 +1445,7 @@ export function App({
                         </Dropdown.Item>
                         <Dropdown.Item
                           className="menu-item"
-                          onSelect={() => setShowTrash(true)}
+                          onSelect={showTrashFolder}
                         >
                           <Trash2 size={15} />
                           <span>Trash</span>
@@ -1371,8 +1514,7 @@ export function App({
                                 file={selectedFiles[0]}
                                 kind="dropdown"
                                 disabled={
-                                  !!busy ||
-                                  fileActionDisabled(id, selectedFiles)
+                                  fileActionDisabled(id, selectedFiles, listing?.readOnly, !!busy)
                                 }
                               />
                             ) : (
@@ -1383,8 +1525,7 @@ export function App({
                                   id === "trash" && "menu-danger",
                                 )}
                                 disabled={
-                                  !!busy ||
-                                  fileActionDisabled(id, selectedFiles)
+                                  fileActionDisabled(id, selectedFiles, listing?.readOnly, !!busy)
                                 }
                                 onSelect={() => handleAction(id)}
                               >
@@ -1463,7 +1604,7 @@ export function App({
                   </Dropdown.Content>
                 </Dropdown.Portal>
               </Dropdown.Root>
-              {!showTrash && (
+              {!showTrash && !analyzing && (
                 <>
                   <Tip label={preview ? "Hide inspector" : "Show inspector"}>
                     <Button
@@ -1531,6 +1672,7 @@ export function App({
             </div>
           </header>
           <div className="workspace">
+            {usage.view && <SpaceUsagePane view={usage.view} show={usage.show} close={returnToFiles} reveal={revealUsageItem} />}
             {showTrash ? (
               <section className="trash-view">
                 <div className="trash-heading">
@@ -1617,7 +1759,7 @@ export function App({
                 )}
               </section>
             ) : (
-              <>
+              <div className={cn("browse-pane", analyzing && "browse-away")} inert={analyzing}>
                 {error ? (
                   <div className="error-state">
                     <CircleAlert size={34} strokeWidth={1.25} />
@@ -1642,6 +1784,7 @@ export function App({
                   <FileBrowser
                     key={listing?.path || path}
                     files={visible}
+                    directoryEntries={listing?.entries || []}
                     view={view}
                     showKind={showKind}
                     selected={selected}
@@ -1664,11 +1807,14 @@ export function App({
                       pins.some((pin) => pin.path === folderPath)
                     }
                     onPinCurrent={togglePin}
+                    onSpaceUsage={() => openSpaceUsage(currentPath)}
+                    revealPath={revealPath}
+                    onRevealed={onRevealed}
                     readOnly={listing?.readOnly ?? true}
                     onPaste={() => void paste()}
                     canPaste={!!clipboard}
-                    hidden={hidden}
-                    onToggleHidden={() => setHidden(!hidden)}
+                    hidden={listHidden}
+                    onToggleHidden={() => changeHidden(!listHidden)}
                     onViewChange={setView}
                     onTogglePreview={() => setPreview(!preview)}
                     previewOpen={preview}
@@ -1733,23 +1879,28 @@ export function App({
                       onOpen={go}
                       onCopyPath={copyPath}
                     />
+                    <OperationActivity operations={operations} theme={effectiveTheme} home={session.home} />
                   </aside>
                 )}
-              </>
+              </div>
             )}
           </div>
+          {(!preview || showTrash || analyzing) && (
+            <OperationActivity operations={operations} floating theme={effectiveTheme} home={session.home} />
+          )}
           <footer className="statusbar">
-            <span className="status-folder" title={currentPath}>
+            <span className="status-folder" title={toolbarPath}>
               {title}
-              {!showTrash && listing?.readOnly && (
+              {!showTrash && !analyzing && listing?.readOnly && (
                 <span className="readonly-label">
                   <LockKeyhole size={10} />
                   Read-only
                 </span>
               )}
             </span>
+            <OperationStatus operations={operations} inspector={preview && !showTrash && !analyzing} />
             <span className="status-count" aria-live="polite">
-              {busy ? (
+              {usage.view ? <UsageStatus view={usage.view} /> : busy && !["Copying files", "Moving files", "Creating ZIP", "Extracting archive"].includes(busy) ? (
                 <>
                   <LoaderCircle size={11} className="spin" />
                   {busy}…
@@ -1765,6 +1916,7 @@ export function App({
           </footer>
         </main>
       </div>
+      <OperationDetails operations={operations} />
       <Dialog
         open={!!editDialog}
         onOpenChange={(value) => {

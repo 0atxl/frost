@@ -9,7 +9,7 @@
   },
   "scripts": {
     "dev": "node --import tsx scripts/dev.ts",
-    "build": "tsc -b && vite build && tsc -p tsconfig.server.json && cp server/desktop.py build/server/desktop.py",
+    "build": "tsc -b && vite build && tsc -p tsconfig.server.json && cp server/desktop.py server/archives.py build/server/",
     "start": "node build/server/index.js",
     "test": "node --import tsx --test tests/*.test.ts",
     "check": "tsc -b && tsc -p tsconfig.server.json --noEmit",
@@ -26,6 +26,7 @@
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "highlight.js": "^11.12.0",
+    "liveline": "^0.0.7",
     "lucide-react": "^1.62.0",
     "mime-types": "^3.0.2",
     "pdfjs-dist": "^6.4.299",

@@ -44,6 +44,8 @@ The development UI uses port 4317 and proxies the filesystem service on port 431
 - Grid and list layouts, sorting, hidden files, and filename filtering within the current folder.
 - A Spotlight-style Find panel with fuzzy filename matching, text-content search, optional subfolders, keyboard navigation, and matching-line previews. Open it with Find or Ctrl/Cmd + K.
 - Drag-selection rectangles with edge scrolling, keyboard selection, copy/cut/paste, folder creation, rename, and moves within a filesystem.
+- Longer copies, ZIP operations and batch moves show activity in the Inspector or status bar. Pause stops at the next safe boundary. Resume continues the same job. Cancel keeps completed copies and moves, and discards unfinished output where Frost can identify it. Closing the activity panel only collapses it. Closing the tab or locking Frost while a job is paused cancels it.
+- Right-click files or folders to compress them into a ZIP beside the selection. Right-click a ZIP, TAR.GZ, or TGZ file to extract it into the folder named in the menu. Extraction allows up to 10,000 entries and 8 GiB of file contents. Frost rejects links and special files.
 - System Trash with restore, Undo when the desktop returns the new Trash item, permanent deletion, and confirmed emptying. Old Frost Trash items remain available for recovery.
 - Mounted drives and volumes in the Devices sidebar, refreshed every eight seconds. Unmounted volumes are labeled through their tooltip and remain disabled; mount or unlock them using the system desktop.
 - Mounted SSHFS folders, including read-only mounts. Frost uses their local paths and does not establish SSH connections.
@@ -52,7 +54,7 @@ The development UI uses port 4317 and proxies the filesystem service on port 431
 - Open in default app and an Open with submenu populated from registered Linux file associations, plus Open folder in new browser tab. In file menus, hover over Open with or click it to expand the submenu. In Quick View, click Open with for an anchored dropdown; the preview stays open. File changes made in Frost notify other tabs on the same origin.
 - Light/dark/system appearance, a matching app lock, delayed loading indicator, and notifications with a countdown that pauses during interaction.
 
-File operations affect real files. Name collisions are reported and skipped; there is no overwrite action. Files changed concurrently by another process can cause an operation to fail. Refresh or refocus Frost after external changes.
+File operations affect real files. Archive actions add a numbered suffix when the destination exists. Other file operations report name collisions and skip the conflicting item. Files changed concurrently by another process can cause an operation to fail. Refresh or refocus Frost after external changes.
 
 ## Available folders and state
 

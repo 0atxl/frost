@@ -3,6 +3,8 @@ import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import mime from "mime-types";
+import { OperationCanceled, type OperationProgress, type ProgressListener } from "../shared/progress.js";
+import type { OperationControl } from "./operation-control.js";
 import type {
   FileEntry,
   FileKind,
@@ -164,8 +166,8 @@ let mountCache: { at: number; mounts: { path: string; ro: boolean }[] } = {
   at: 0,
   mounts: [],
 };
-async function isReadOnlyMount(input: string) {
-  if (Date.now() - mountCache.at > 3000) {
+export async function readMounts(fresh = false) {
+  if (fresh || Date.now() - mountCache.at > 3000) {
     const source = await fs.readFile("/proc/self/mountinfo", "utf8");
     mountCache = {
       at: Date.now(),
@@ -184,8 +186,11 @@ async function isReadOnlyMount(input: string) {
         .sort((a, b) => b.path.length - a.path.length),
     };
   }
+  return mountCache.mounts;
+}
+async function isReadOnlyMount(input: string) {
   return (
-    mountCache.mounts.find((mount) => within(mount.path, input))?.ro ?? false
+    (await readMounts()).find((mount) => within(mount.path, input))?.ro ?? false
   );
 }
 
@@ -309,10 +314,24 @@ export class FileSystem {
       throw new FileError("Only regular files can be opened.");
     return file;
   }
-  exclusive<T>(fn: () => Promise<T>): Promise<T> {
-    const result = this.queue.then(fn, fn);
+  exclusive<T>(fn: () => Promise<T>, control?: OperationControl): Promise<T> {
+    let started = false;
+    const start = async () => {
+      started = true;
+      await control?.checkpoint();
+      return fn();
+    };
+    const result = this.queue.then(start, start);
     this.queue = result.catch(() => undefined);
-    return result;
+    if (!control) return result;
+    // A canceled waiter can finish immediately, even behind a paused job.
+    const signal = control.cancellation.signal;
+    return new Promise<T>((resolve, reject) => {
+      const canceled = () => { if (!started) reject(new OperationCanceled()); };
+      signal.addEventListener("abort", canceled, { once: true });
+      if (signal.aborted) canceled();
+      result.then(resolve, reject).finally(() => signal.removeEventListener("abort", canceled));
+    });
   }
   async entry(input: string): Promise<FileEntry> {
     const absolute = this.expand(input);
@@ -416,11 +435,43 @@ export class FileSystem {
     paths: string[],
     parent: string,
     mode: "copy" | "move",
+    report?: ProgressListener,
+    control?: OperationControl,
   ): Promise<OperationResult> {
     return this.exclusive(async () => {
       const result: OperationResult = { completed: [], errors: [] };
-      for (const input of paths) {
+      const progress: OperationProgress = {
+        processedBytes: 0,
+        totalBytes: null,
+        phase: "preparing",
+        destination: parent,
+        ...(mode === "move" ? { completedItems: 0, totalItems: paths.length } : {}),
+      };
+      const publish = () => report?.({ ...progress });
+      publish();
+      // Rename moves need no walk or byte copying. Preserve their fast path.
+      if (mode === "copy" && report) {
+        let total = 0;
         try {
+          for (const input of paths) {
+            const source = this.expand(input);
+            const real = await this.resolve(source);
+            if (within(real, this.dataDir)) throw new FileError("Internal data");
+            total += await this.copySize(source, control);
+          }
+          progress.totalBytes = Number.isSafeInteger(total) ? total : null;
+        } catch (error) {
+          if (error instanceof OperationCanceled) throw error;
+          // An unreadable or changing tree must not prevent other items copying.
+          progress.totalBytes = null;
+        }
+      }
+      progress.phase = "running";
+      publish();
+      for (const input of paths) {
+        let copyingTo: string | undefined;
+        try {
+          await control?.checkpoint();
           const source =
             mode === "move"
               ? await this.mutationPath(input)
@@ -435,22 +486,140 @@ export class FileSystem {
             throw new FileError(
               "This folder contains Frost’s internal data. Choose a subfolder.",
             );
-          if (mode === "copy")
-            await fs.cp(source, dest, {
-              recursive: true,
-              force: false,
-              errorOnExist: true,
-              dereference: false,
-              verbatimSymlinks: true,
-            });
-          else await fs.rename(source, dest);
+          progress.source = source;
+          progress.destination = dest;
+          publish();
+          if (mode === "copy") {
+            copyingTo = report ? dest : undefined;
+            if (report) {
+              await this.copyMeasured(source, dest, (bytes) => {
+                progress.processedBytes += bytes;
+                if (progress.totalBytes !== null && progress.processedBytes > progress.totalBytes)
+                  progress.totalBytes = null;
+                publish();
+              }, control);
+            } else {
+              await fs.cp(source, dest, {
+                recursive: true, force: false, errorOnExist: true,
+                dereference: false, verbatimSymlinks: true,
+              });
+            }
+          } else await fs.rename(source, dest);
           result.completed.push(input);
+          if (mode === "move") {
+            progress.completedItems = result.completed.length;
+            publish();
+          }
         } catch (error) {
+          if (error instanceof OperationCanceled) {
+            result.canceled = true;
+            if (copyingTo && await exists(copyingTo).catch(() => false))
+              (result.partialPaths ??= []).push(copyingTo);
+            break;
+          }
           result.errors.push({ path: input, message: errorMessage(error) });
+          if (copyingTo && await exists(copyingTo).catch(() => false))
+            (result.partialPaths ??= []).push(copyingTo);
         }
       }
       return result;
-    });
+    }, control);
+  }
+  private async copySize(source: string, control?: OperationControl): Promise<number> {
+    await control?.checkpoint();
+    this.check(source);
+    const stat = await fs.lstat(source);
+    if (stat.isSymbolicLink()) return 0;
+    if (stat.isFile()) return stat.size;
+    if (!stat.isDirectory()) throw new FileError("Unknown copy size");
+    let bytes = 0;
+    for (const name of await fs.readdir(source))
+      bytes += await this.copySize(path.join(source, name), control);
+    return bytes;
+  }
+  private async copyMeasured(source: string, dest: string, advance: (bytes: number) => void, control?: OperationControl): Promise<void> {
+    await control?.checkpoint();
+    const info = await fs.lstat(source);
+    if (info.isFile()) return this.copyFileMeasured(source, dest, advance, control);
+    if (!info.isDirectory()) {
+      // Preserve links verbatim and retain Node's handling of special files.
+      await fs.cp(source, dest, { force: false, errorOnExist: true, dereference: false, verbatimSymlinks: true });
+      return;
+    }
+    const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
+    const input = await fs.open(source, flags);
+    try {
+      await fs.mkdir(dest, { mode: 0o700 });
+      const output = await fs.open(dest, flags);
+      try {
+        // Pin both directories across pauses. If a name is replaced while
+        // paused, child operations cannot follow it to another folder.
+        const from = `/proc/self/fd/${input.fd}`, to = `/proc/self/fd/${output.fd}`;
+        for (const name of await fs.readdir(from))
+          await this.copyMeasured(path.join(from, name), path.join(to, name), advance, control);
+        await output.chmod(info.mode);
+      } catch (error) {
+        if (error instanceof OperationCanceled) {
+          const created = await output.stat({ bigint: true });
+          const current = await fs.lstat(dest, { bigint: true }).catch(() => null);
+          if (current && current.dev === created.dev && current.ino === created.ino)
+            await fs.rmdir(dest).catch(() => {}); // Nonempty folders contain completed work.
+        }
+        throw error;
+      } finally {
+        await output.close();
+      }
+    } finally {
+      await input.close();
+    }
+  }
+  private async copyFileMeasured(source: string, dest: string, advance: (bytes: number) => void, control?: OperationControl) {
+    const input = await fs.open(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const stat = await input.stat();
+      if (!stat.isFile()) throw new FileError("The source changed during copying.");
+      const output = await fs.open(dest, "wx", stat.mode);
+      try {
+        // Creation itself can leave an empty partial file if the next I/O fails.
+        advance(0);
+        const buffer = Buffer.allocUnsafe(256 * 1024);
+        let written = 0;
+        while (true) {
+          if (control && control.state !== "active") {
+            const before = await output.stat({ bigint: true });
+            try {
+              await control.checkpoint();
+            } catch (error) {
+              // Leave replaced or edited output for inspection. Never remove
+              // a folder recursively: its already completed children stay put.
+              const current = await fs.lstat(dest, { bigint: true }).catch(() => null);
+              if (error instanceof OperationCanceled && current && current.dev === before.dev &&
+                  current.ino === before.ino && current.ctimeNs === before.ctimeNs &&
+                  current.size === BigInt(written)) await fs.unlink(dest).catch(() => {});
+              throw error;
+            }
+            const after = await fs.lstat(dest, { bigint: true });
+            if (after.dev !== before.dev || after.ino !== before.ino || after.ctimeNs !== before.ctimeNs)
+              throw new FileError("The output changed while copying was paused.");
+          }
+          const { bytesRead } = await input.read(buffer, 0, buffer.length, null);
+          if (!bytesRead) break;
+          let offset = 0;
+          while (offset < bytesRead) {
+            const { bytesWritten } = await output.write(buffer, offset, bytesRead - offset, null);
+            if (!bytesWritten) throw new FileError("The destination stopped accepting data.");
+            offset += bytesWritten;
+            written += bytesWritten;
+            advance(bytesWritten);
+          }
+        }
+        await output.chmod(stat.mode);
+      } finally {
+        await output.close();
+      }
+    } finally {
+      await input.close();
+    }
   }
   async trash(paths: string[]): Promise<OperationResult> {
     return this.exclusive(async () => {

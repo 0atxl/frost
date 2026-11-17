@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useMemo,
   useRef,
   useState,
   type MouseEvent,
@@ -8,6 +9,7 @@ import {
 import { useVirtualizer } from "@tanstack/react-virtual";
 import * as Context from "@radix-ui/react-context-menu";
 import {
+  Archive,
   ArrowDown,
   ArrowUp,
   Check,
@@ -15,6 +17,7 @@ import {
   ExternalLink,
   SquareArrowOutUpRight,
   FolderOpen,
+  HardDrive,
   Link2,
   Scissors,
   Pencil,
@@ -33,6 +36,7 @@ import {
   Star,
 } from "lucide-react";
 import type { FileEntry } from "../../shared/types";
+import { extractionLabel, extractionStem } from "../../shared/archives";
 import { thumbnailUrl } from "@/lib/api";
 import { CachedThumbnail } from "./cached-thumbnail";
 import { fileType, formatDate, formatSize, type SortBy } from "@/lib/utils";
@@ -44,11 +48,14 @@ export type FileAction =
   | "open"
   | "preview"
   | "info"
+  | "space-usage"
   | "rename"
   | "copy"
   | "cut"
   | "move"
   | "copy-path"
+  | "compress"
+  | "extract"
   | "pin"
   | "new-tab"
   | "external"
@@ -67,6 +74,7 @@ const actions: {
     icon: SquareArrowOutUpRight,
   },
   { id: "pin", label: "Pin folder", icon: Star },
+  { id: "space-usage", label: "Show space usage", icon: HardDrive },
   { id: "external", label: "Open in default app", icon: ExternalLink },
   { id: "open-with", label: "Open with…", icon: ExternalLink },
   { id: "preview", label: "Quick View", icon: ScanEye, shortcut: "Space" },
@@ -78,9 +86,13 @@ const actions: {
   { id: "copy-path", label: "Copy path", icon: Link2 },
   { id: "trash", label: "Move to Trash", icon: Trash2, shortcut: "Del" },
 ];
-export function fileActionsFor(file: FileEntry | undefined, count: number) {
-  return actions.filter((action) =>
-    action.id === "open" || action.id === "new-tab" || action.id === "pin"
+export function fileActionsFor(
+  file: FileEntry | undefined,
+  count: number,
+  contextEntries?: FileEntry[],
+) {
+  const available = actions.filter((action) =>
+    action.id === "open" || action.id === "new-tab" || action.id === "pin" || action.id === "space-usage"
       ? count === 1 && file?.kind === "folder"
       : action.id === "preview" ||
           action.id === "external" ||
@@ -90,8 +102,36 @@ export function fileActionsFor(file: FileEntry | undefined, count: number) {
           ? count === 1
           : true,
   );
+  if (contextEntries && file && count > 0) {
+    available.push({ id: "compress", label: "Compress to ZIP", icon: Archive });
+    const stem =
+      count === 1 && file.kind !== "folder" && extractionStem(file.name);
+    if (stem) {
+      const siblings = new Set(contextEntries.map((entry) => entry.name));
+      available.push({
+        id: "extract",
+        label: extractionLabel(stem, siblings),
+        icon: FolderOpen,
+      });
+    }
+  }
+  return available;
 }
-export function fileActionDisabled(action: FileAction, files: FileEntry[]) {
+export function fileActionDisabled(
+  action: FileAction,
+  files: FileEntry[],
+  readOnly = false,
+  busy = false,
+) {
+  if (action === "space-usage")
+    return files.some((file) => !file.accessible || file.isSymlink);
+  if (busy && ["rename", "copy", "cut", "move", "trash", "compress", "extract"].includes(action))
+    return true;
+  if (action === "compress" || action === "extract")
+    return (
+      readOnly ||
+      files.some((file) => !file.writable || !file.accessible || file.isSymlink)
+    );
   return ["rename", "cut", "move", "trash"].includes(action)
     ? files.some((file) => !file.writable)
     : ["open", "new-tab", "preview", "external", "open-with"].includes(
@@ -137,6 +177,7 @@ function Thumbnail({ file }: { file: FileEntry }) {
 }
 interface Props {
   files: FileEntry[];
+  directoryEntries: FileEntry[];
   view: "grid" | "list";
   showKind: boolean;
   selected: Set<string>;
@@ -168,9 +209,13 @@ interface Props {
   isPinned: (path: string) => boolean;
   currentPath: string;
   onPinCurrent: () => void;
+  onSpaceUsage: () => void;
+  revealPath: string | null;
+  onRevealed: () => void;
 }
 export function FileBrowser({
   files,
+  directoryEntries,
   view,
   showKind,
   selected,
@@ -199,11 +244,14 @@ export function FileBrowser({
   isPinned,
   currentPath,
   onPinCurrent,
+  onSpaceUsage,
+  revealPath,
+  onRevealed,
 }: Props) {
   const scrollRef = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(800);
+  const [width, setWidth] = useState(0);
   const columns =
-    view === "list" ? 1 : Math.max(1, Math.floor((width - 24) / 104));
+    view === "list" ? 1 : Math.max(1, Math.floor(((width || 800) - 24) / 104));
   const virtualizer = useVirtualizer({
     count: Math.ceil(files.length / columns),
     getScrollElement: () => scrollRef.current,
@@ -225,6 +273,17 @@ export function FileBrowser({
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: 0 });
   }, [query]);
+  useEffect(() => {
+    if (!revealPath || !width || loading) return;
+    const index = files.findIndex((file) => file.path === revealPath);
+    if (index < 0) return;
+    virtualizer.scrollToIndex(Math.floor(index / columns), { align: "auto" });
+    const frame = requestAnimationFrame(() => {
+      scrollRef.current?.querySelector<HTMLButtonElement>(`[data-file-index="${index}"]`)?.focus({ preventScroll: true });
+      onRevealed();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [revealPath, files, loading, columns, width, virtualizer, onRevealed]);
   function keyDown(event: KeyboardEvent, file: FileEntry, index: number) {
     let next = index;
     if (event.key === "ArrowRight" && view === "grid") next++;
@@ -256,6 +315,10 @@ export function FileBrowser({
   const lastDragSelection = useRef<Set<string>>(new Set());
   const dirty = useRef(false);
   const [contextFiles, setContextFiles] = useState<FileEntry[]>([]);
+  const contextActions = useMemo(
+    () => fileActionsFor(contextFiles[0], contextFiles.length, directoryEntries),
+    [contextFiles, directoryEntries],
+  );
   const drag = useRef<{
     pointer: number;
     x: number;
@@ -396,7 +459,6 @@ export function FileBrowser({
           onClick={(event) => onSelect(file, event)}
           onDoubleClick={() => onOpen(file)}
           onKeyDown={(event) => keyDown(event, file, index)}
-          disabled={busy}
         >
           {view === "grid" ? (
             <>
@@ -526,7 +588,6 @@ export function FileBrowser({
               if (
                 event.button !== 0 ||
                 event.pointerType === "touch" ||
-                busy ||
                 loading ||
                 (event.target as HTMLElement).closest(
                   "button,a,input,.file-item",
@@ -670,24 +731,24 @@ export function FileBrowser({
           }}
         >
           {contextFiles.length ? (
-            fileActionsFor(contextFiles[0], contextFiles.length).map(
+            contextActions.map(
               ({ id, label, icon: Icon, shortcut }) =>
                 id === "open-with" ? (
                   <OpenWithSubmenu
                     key={id}
                     file={contextFiles[0]}
                     kind="context"
-                    disabled={busy || fileActionDisabled(id, contextFiles)}
+                    disabled={fileActionDisabled(id, contextFiles, readOnly, busy)}
                   />
                 ) : (
                   <Context.Item
                     key={id}
                     className={`menu-item ${id === "trash" ? "menu-danger" : ""}`}
-                    disabled={busy || fileActionDisabled(id, contextFiles)}
+                    disabled={fileActionDisabled(id, contextFiles, readOnly, busy)}
                     onSelect={() => onAction(id, contextFiles)}
                   >
                     <Icon size={15} />
-                    <span>
+                    <span className={id === "extract" ? "archive-destination" : undefined}>
                       {id === "pin" && isPinned(contextFiles[0].path)
                         ? "Unpin folder"
                         : label}
@@ -726,6 +787,10 @@ export function FileBrowser({
                 </span>
               </Context.Item>
               <Context.Separator className="menu-separator" />
+              <Context.Item className="menu-item" disabled={loading} onSelect={onSpaceUsage}>
+                <HardDrive size={15} />
+                <span>Show space usage</span>
+              </Context.Item>
               <Context.Item
                 className="menu-item"
                 onSelect={() => onViewChange(view === "list" ? "grid" : "list")}
