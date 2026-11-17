@@ -2538,6 +2538,22 @@
     font-size: 13px;
     font-weight: 550;
   }
+  .usage-progress {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 12px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--line);
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .usage-progress > span {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
   .usage-selection {
     justify-content: flex-end;
     border-top: 1px solid var(--line);

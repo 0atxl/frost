@@ -1,5 +1,5 @@
 import * as fs from "node:fs/promises";
-import { constants, type BigIntStats } from "node:fs";
+import { constants, type BigIntStats, type Dirent } from "node:fs";
 import path from "node:path";
 import type { ServerResponse } from "node:http";
 import {
@@ -22,14 +22,58 @@ const MAX_FOLDERS = 32768;
 const MAX_LINKS = 65536;
 const MAX_DETAIL_ITEMS = 16384;
 const MAX_DETAIL_PER_FOLDER = 256;
+const METADATA_BATCH_SIZE = 3;
+const UPDATE_INTERVAL = 200;
 const directoryFlags =
   constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const systemPath = /^\/(?:dev|sys|proc)(?:\/|$)/;
 type Total = Pick<UsageFolder, "size" | "skipped" | "linkLimit">;
+type ChildMetadata =
+  | { state: "ignored" }
+  | { state: "excluded"; directory: boolean }
+  | { state: "ready"; stat: BigIntStats };
 const compare = (
   a: Pick<UsageItem, "size" | "name">,
   b: Pick<UsageItem, "size" | "name">,
 ) => b.size - a.size || (a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+
+// Share three I/O slots across scans, leaving one default libuv worker free.
+// Each walk submits at most one batch, and abort removes queued work immediately.
+// Running filesystem calls retain their slots until they actually return.
+class ScanIO {
+  private active = 0;
+  private waiting = new Set<() => void>();
+
+  async run<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
+    await new Promise<void>((resolve, reject) => {
+      const start = () => {
+        this.waiting.delete(start);
+        signal?.removeEventListener("abort", abort);
+        this.active++;
+        resolve();
+      };
+      const abort = () => {
+        this.waiting.delete(start);
+        reject(signal!.reason);
+      };
+      if (this.active < METADATA_BATCH_SIZE) start();
+      else {
+        this.waiting.add(start);
+        signal?.addEventListener("abort", abort, { once: true });
+      }
+    });
+    try {
+      signal?.throwIfAborted();
+      return await task();
+    } finally {
+      this.active--;
+      this.waiting.values().next().value?.();
+    }
+  }
+}
+
+const scanIO = new ScanIO();
 
 // Keep a sorted window even for a directory with millions of immediate files.
 class Page {
@@ -63,7 +107,7 @@ class Page {
     return {
       path: folder,
       ...total,
-      items: this.items,
+      items: [...this.items],
       start,
       count: this.count,
     };
@@ -134,6 +178,7 @@ export class SpaceUsageScan {
     cursor: UsageCursor | undefined,
     signal: AbortSignal,
     progress: (scanned: number) => void,
+    partial?: (snapshot: () => UsageFolder) => void,
   ): Promise<UsageFolder> {
     signal.throwIfAborted();
     const folder = this.files.expand(input);
@@ -144,7 +189,11 @@ export class SpaceUsageScan {
       throw new FileError("Choose a folder within this scan.");
     if (systemPath.test(folder))
       throw new FileError("System interfaces cannot be scanned.");
-    const mounts = new Set((await readMounts(true)).map((entry) => entry.path));
+    const io = <T>(task: () => Promise<T>) => scanIO.run(task, signal);
+    const mounts = new Set(
+      (await io(() => readMounts(true))).map((entry) => entry.path),
+    );
+    signal.throwIfAborted();
     // Check the mount table before touching a mountpoint (including bind mounts
     // and unavailable network shares). The selected root is the sole exception.
     for (let p = folder; p !== this.root; p = path.dirname(p)) {
@@ -160,30 +209,35 @@ export class SpaceUsageScan {
       .filter(Boolean)) {
       signal.throwIfAborted();
       prefix = path.join(prefix, component);
-      if ((await fs.lstat(prefix)).isSymbolicLink())
+      if ((await io(() => fs.lstat(prefix))).isSymbolicLink())
         throw new FileError("Symbolic links cannot be scanned.");
     }
     signal.throwIfAborted();
     const page = new Page(cursor);
-    let scanned = 0,
-      lastUpdate = 0;
+    let scanned = 0;
     const walk = async (
       location: string,
       source: string,
       collect: boolean,
     ): Promise<Total> => {
       signal.throwIfAborted();
-      const handle = await fs.open(source, directoryFlags);
+      const handle = await io(() => fs.open(source, directoryFlags));
       try {
+        signal.throwIfAborted();
         const fdPath = `/proc/self/fd/${handle.fd}`;
-        if ((await fs.readlink(fdPath)) !== location)
+        if ((await io(() => fs.readlink(fdPath))) !== location)
           throw new FileError("This folder moved during the scan.");
-        const id = await mountId(handle.fd);
+        const id = await io(() => mountId(handle.fd));
+        signal.throwIfAborted();
         this.mount ??= id;
         if (id !== this.mount)
           throw new FileError("The mount changed during the scan.");
-        this.device ??= (await handle.stat({ bigint: true })).dev;
-        await fs.access(fdPath, constants.R_OK | constants.X_OK);
+        if (this.device === undefined) {
+          const stat = await io(() => handle.stat({ bigint: true }));
+          signal.throwIfAborted();
+          this.device = stat.dev;
+        }
+        await io(() => fs.access(fdPath, constants.R_OK | constants.X_OK));
         signal.throwIfAborted();
         const cached = collect && this.details.get(location);
         if (cached) {
@@ -195,6 +249,7 @@ export class SpaceUsageScan {
           };
         }
         const total: Total = { size: 0, skipped: 0 };
+        const snapshot = () => page.finish(folder, total);
         let detail: UsageItem[] | null = [];
         const record = (
           name: string,
@@ -210,41 +265,73 @@ export class SpaceUsageScan {
             size,
             ...flags,
           };
-          if (collect) page.add(item);
+          if (collect) {
+            page.add(item);
+            partial?.(snapshot);
+          }
           detail?.push(item);
         };
-        const directory = await fs.opendir(fdPath);
-        try {
-          for await (const child of directory) {
+        const metadata = async (child: Dirent): Promise<ChildMetadata> => {
+          signal.throwIfAborted();
+          const childPath = path.join(location, child.name);
+          if (childPath === this.files.dataDir) return { state: "ignored" };
+          this.files.expand(childPath);
+          if (mounts.has(childPath) || systemPath.test(childPath))
+            return { state: "excluded", directory: child.isDirectory() };
+          // Lookups stay relative to the pinned parent. Check mount boundaries
+          // before lstat or access so excluded network shares are never touched.
+          const source = path.join(fdPath, child.name);
+          const stat = await io(() => fs.lstat(source, { bigint: true }));
+          signal.throwIfAborted();
+          if (stat.dev !== this.device)
+            return { state: "excluded", directory: stat.isDirectory() };
+          if (stat.isFile()) await io(() => fs.access(source, constants.R_OK));
+          signal.throwIfAborted();
+          return { state: "ready", stat };
+        };
+        const consume = async (batch: Dirent[]) => {
+          // Settle every lookup before descending or closing the pinned parent.
+          // Applying results in readdir/DFS order keeps hard-link ownership
+          // independent of which parallel lookup finishes first.
+          let results: PromiseSettledResult<ChildMetadata>[] = [];
+          for (let index = 0; index < batch.length; index++) {
+            if (!results.length) {
+              results = await Promise.allSettled(
+                batch.slice(index).map(metadata),
+              );
+              signal.throwIfAborted();
+            }
+            const child = batch[index];
+            const result = results.shift()!;
+            progress(++scanned);
             signal.throwIfAborted();
-            scanned++;
-            if (Date.now() - lastUpdate >= 200) {
-              progress(scanned);
-              lastUpdate = Date.now();
+            if (result.status === "rejected") {
+              total.skipped++;
+              continue;
+            }
+            if (result.value.state === "ignored") continue;
+            if (result.value.state === "excluded") {
+              record(child.name, result.value.directory, 0, { excluded: true });
+              continue;
             }
             const childPath = path.join(location, child.name);
-            if (childPath === this.files.dataDir) continue;
             try {
-              this.files.expand(childPath);
-              if (mounts.has(childPath) || systemPath.test(childPath)) {
-                record(child.name, child.isDirectory(), 0, { excluded: true });
-                continue;
-              }
               // All child lookups are relative to the pinned parent, including
               // directory opens. A replacement link can never redirect descent.
               const source = path.join(fdPath, child.name);
-              const stat = await fs.lstat(source, { bigint: true });
-              signal.throwIfAborted();
-              if (stat.dev !== this.device) {
-                record(child.name, stat.isDirectory(), 0, { excluded: true });
-                continue;
-              }
+              const { stat } = result.value;
               let size: number;
               if (stat.isDirectory()) {
                 let childTotal =
                   this.totals.get(childPath) ?? this.details.get(childPath);
                 if (!childTotal) {
+                  // A subtree can take long enough for later siblings to change.
+                  // Discard their prefetched metadata, including failures, before
+                  // descending. Refill the remaining batch after the walk, even
+                  // if it fails, so accounting uses fresh stats and access checks.
+                  results.length = 0;
                   childTotal = await walk(childPath, source, false);
+                  signal.throwIfAborted();
                   if (this.totals.size >= MAX_FOLDERS)
                     this.totals.delete(this.totals.keys().next().value!);
                   this.totals.set(childPath, childTotal);
@@ -253,8 +340,6 @@ export class SpaceUsageScan {
                 if (childTotal.linkLimit) total.linkLimit = true;
                 size = childTotal.size;
               } else {
-                if (stat.isFile()) await fs.access(source, constants.R_OK);
-                signal.throwIfAborted();
                 size = this.allocated(stat, childPath, total);
               }
               total.size += size;
@@ -269,11 +354,28 @@ export class SpaceUsageScan {
               total.skipped++;
             }
           }
+        };
+        const directory = await io(() => fs.opendir(fdPath));
+        let batch: Dirent[] = [];
+        try {
+          while (true) {
+            const child = await io(() => directory.read());
+            signal.throwIfAborted();
+            if (!child) break;
+            batch.push(child);
+            if (batch.length === METADATA_BATCH_SIZE) {
+              await consume(batch);
+              batch = [];
+            }
+          }
         } catch {
           signal.throwIfAborted();
           // Keep entries already counted if the directory changes during readdir.
           total.skipped++;
+        } finally {
+          await scanIO.run(() => directory.close());
         }
+        if (batch.length) await consume(batch);
         signal.throwIfAborted();
         if (detail)
           this.remember({
@@ -285,7 +387,7 @@ export class SpaceUsageScan {
           });
         return total;
       } finally {
-        await handle.close();
+        await scanIO.run(() => handle.close());
       }
     };
     const total = await walk(folder, folder, true);
@@ -364,9 +466,15 @@ export class SpaceUsage {
       controller.signal,
       session.controller.signal,
     ]);
+    let scanned = 0;
+    let sentScanned = 0;
+    let pendingSnapshot: (() => UsageFolder) | undefined;
+    let timer: ReturnType<typeof setInterval> | undefined;
     const close = () => {
       if (controller.signal.aborted) return;
       controller.abort();
+      clearInterval(timer);
+      pendingSnapshot = undefined;
       if (start === true) {
         session.controller.abort();
         session.scan.clear();
@@ -396,13 +504,34 @@ export class SpaceUsage {
       "Cache-Control": "no-store, no-transform",
       "X-Accel-Buffering": "no",
     });
-    const send = (event: UsageEvent) => res.write(JSON.stringify(event) + "\n");
+    const send = (event: UsageEvent) => {
+      if (
+        this.lock.get(cookie) &&
+        !signal.aborted &&
+        !res.destroyed &&
+        !res.writableEnded
+      )
+        res.write(JSON.stringify(event) + "\n");
+    };
     send({ type: "progress", scanned: 0 });
+    // Keep one lazy snapshot, not a queue of serialized pages. Slow readers
+    // skip intermediate updates and receive the newest page after draining.
+    timer = setInterval(() => {
+      if (signal.aborted || res.destroyed || res.writableNeedDrain) return;
+      if (pendingSnapshot) {
+        const folder = pendingSnapshot();
+        pendingSnapshot = undefined;
+        send({ type: "partial", scanned, folder });
+      } else if (scanned !== sentScanned) {
+        send({ type: "progress", scanned });
+      }
+      sentScanned = scanned;
+    }, UPDATE_INTERVAL);
     try {
       await previous?.done;
       signal.throwIfAborted();
-      // A disconnected share can keep one filesystem call pending after cancel.
-      // Keep a thread available for the rest of Frost until that call returns.
+      // Bound concurrent walks and queued batches even when a filesystem call
+      // outlives cancellation.
       if (this.walks >= 3)
         throw new FileError(
           "Other folders are still being scanned. Try again shortly.",
@@ -410,16 +539,28 @@ export class SpaceUsage {
         );
       this.walks++;
       const result = await session.scan
-        .folder(folder, page, signal, (scanned) => {
-          if (!res.writableNeedDrain && !signal.aborted)
-            send({ type: "progress", scanned });
-        })
+        .folder(
+          folder,
+          page,
+          signal,
+          (count) => {
+            scanned = count;
+          },
+          start === true
+            ? (snapshot) => {
+                pendingSnapshot = snapshot;
+              }
+            : undefined,
+        )
         .finally(() => {
           this.walks--;
         });
       signal.throwIfAborted();
       if (!this.lock.get(cookie)) return;
+      clearInterval(timer);
+      pendingSnapshot = undefined;
       if (start === true) session.ready = true;
+      send({ type: "progress", scanned });
       send({ type: "folder", folder: result });
       if (start !== true) res.end();
     } catch (error) {
@@ -428,6 +569,8 @@ export class SpaceUsage {
         res.end();
       }
     } finally {
+      clearInterval(timer);
+      pendingSnapshot = undefined;
       finish();
       if (session.active?.done === done) session.active = undefined;
     }

@@ -38,10 +38,12 @@ function MapView({
   folder,
   selected,
   activate,
+  provisional,
 }: {
   folder: UsageFolder;
   selected: string | null;
   activate: (item: UsageItem) => void;
+  provisional: boolean;
 }) {
   const element = useRef<HTMLDivElement>(null);
   const [bounds, setBounds] = useState({ width: 0, height: 0 });
@@ -66,7 +68,11 @@ function MapView({
       aria-label="Space usage treemap"
     >
       {folder.size === 0 && (
-        <span className="usage-map-empty">No allocated file space</span>
+        <span className="usage-map-empty">
+          {provisional
+            ? "No allocated file space counted yet"
+            : "No allocated file space"}
+        </span>
       )}
       {boxes.map(({ index, rect }) => {
         const item = folder.items[index];
@@ -79,12 +85,15 @@ function MapView({
         if (!item)
           return (
             <div
-              key={index}
+              key="other"
               className="usage-other"
               style={style}
-              title="Items on other pages"
+              title={
+                provisional ? "Other completed items" : "Items on other pages"
+              }
             >
-              {rect.width >= 120 && rect.height >= 40 && "Items on other pages"}
+              {rect.width >= 120 && rect.height >= 40 &&
+                (provisional ? "Other completed items" : "Items on other pages")}
             </div>
           );
         const label =
@@ -95,7 +104,7 @@ function MapView({
           percent(item.size, folder.size);
         return (
           <button
-            key={index}
+            key={"item:" + item.name}
             className={`usage-block tint-${index % 4}`}
             style={style}
             aria-label={label}
@@ -124,24 +133,28 @@ function Items({
   folder,
   show,
   reveal,
+  provisional,
 }: {
   folder: UsageFolder;
   show: (name: string, cursor?: UsageCursor) => void;
   reveal: (item: UsageItem) => void;
+  provisional: boolean;
 }) {
-  const [selected, setSelected] = useState<UsageItem | null>(null);
+  const [selectedName, setSelectedName] = useState<string | null>(null);
+  const selected = folder.items.find((item) => item.name === selectedName);
   const scroll = useRef<HTMLDivElement>(null);
   const rows = useVirtualizer({
     count: folder.items.length,
+    getItemKey: (index) => folder.items[index].name,
     estimateSize: () => 26,
     getScrollElement: () => scroll.current,
     overscan: 6,
   });
   function activate(item: UsageItem) {
-    if (item.kind === "folder" && !item.excluded) {
+    if (!provisional && item.kind === "folder" && !item.excluded) {
       show((folder.path === "/" ? "" : folder.path) + "/" + item.name);
     } else {
-      setSelected(item);
+      setSelectedName(item.name);
       rows.scrollToIndex(folder.items.indexOf(item), { align: "auto" });
     }
   }
@@ -164,6 +177,7 @@ function Items({
     );
   }
   function page(direction: UsageCursor["direction"]) {
+    if (provisional) return;
     const item = direction === "before" ? folder.items[0] : folder.items.at(-1);
     if (item)
       show(folder.path, { name: item.name, size: item.size, direction });
@@ -175,6 +189,7 @@ function Items({
           folder={folder}
           selected={selected?.name ?? null}
           activate={activate}
+          provisional={provisional}
         />
         <div
           className="usage-list"
@@ -224,7 +239,11 @@ function Items({
               <p className="usage-list-empty">No items to show</p>
             )}
             {folder.count > 0 && !folder.items.length && (
-              <Button size="sm" onClick={() => show(folder.path)}>
+              <Button
+                size="sm"
+                disabled={provisional}
+                onClick={() => show(folder.path)}
+              >
                 Return to first page
               </Button>
             )}
@@ -234,20 +253,29 @@ function Items({
               <Button
                 size="icon"
                 aria-label="Previous items"
-                disabled={!folder.start}
+                disabled={provisional || !folder.start}
                 onClick={() => page("before")}
               >
                 <ChevronLeft />
               </Button>
-              <span>
+              <span
+                title={
+                  provisional
+                    ? "Pagination is available when the scan finishes."
+                    : undefined
+                }
+              >
                 {(folder.start + 1).toLocaleString()}–
                 {(folder.start + folder.items.length).toLocaleString()} of{" "}
                 {folder.count.toLocaleString()}
+                {provisional ? " completed" : ""}
               </span>
               <Button
                 size="icon"
                 aria-label="Next items"
-                disabled={folder.start + folder.items.length >= folder.count}
+                disabled={
+                  provisional || folder.start + folder.items.length >= folder.count
+                }
                 onClick={() => page("after")}
               >
                 <ChevronRight />
@@ -259,8 +287,8 @@ function Items({
       <div className="usage-selection">
         <Button
           size="sm"
-          disabled={!selected}
-          onClick={() => selected && reveal(selected)}
+          disabled={provisional || !selected}
+          onClick={() => !provisional && selected && reveal(selected)}
         >
           <FolderOpen size={14} /> Reveal in folder
         </Button>
@@ -280,7 +308,7 @@ export function SpaceUsagePane({
   close: () => void;
   reveal: (item: UsageItem) => void;
 }) {
-  const scanning = !view.folder && !view.error;
+  const scanning = view.scanning;
   const back = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     back.current?.focus({ preventScroll: true });
@@ -293,23 +321,31 @@ export function SpaceUsagePane({
           <ArrowLeft size={14} /> Back to files
         </Button>
       </div>
+      {scanning && (
+        <div className="usage-progress">
+          <span>
+            <LoaderCircle size={14} className="spin" />
+            {view.folder
+              ? "Provisional results · Completed top-level items only"
+              : "Scanning folder…"}
+          </span>
+          <Button variant="outline" size="sm" onClick={close}>
+            Cancel scan
+          </Button>
+        </div>
+      )}
       {view.folder ? (
         <Items
           key={JSON.stringify([view.path, view.folder.start])}
           folder={view.folder}
           show={show}
           reveal={reveal}
+          provisional={scanning}
         />
       ) : (
         <div className="usage-message">
           {scanning ? (
-            <>
-              <LoaderCircle size={18} className="spin" />
-              <span>Scanning folder…</span>
-              <Button variant="outline" size="sm" onClick={close}>
-                Cancel scan
-              </Button>
-            </>
+            <span>Waiting for the first item to finish…</span>
           ) : (
             <span role="alert">{view.error}</span>
           )}
@@ -321,13 +357,15 @@ export function SpaceUsagePane({
 
 export function UsageStatus({ view }: { view: UsageView }) {
   if (view.error) return <>Scan stopped</>;
-  if (!view.folder)
+  if (view.scanning)
     return (
       <>
         <LoaderCircle size={11} className="spin" />
         {view.scanned.toLocaleString()} entries scanned
+        {view.folder && <> · {formatSize(view.folder.size)} provisional</>}
       </>
     );
+  if (!view.folder) return null;
   const { count, size, skipped } = view.folder;
   return (
     <>

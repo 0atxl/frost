@@ -26,5 +26,6 @@ export interface UsageFolder {
 
 export type UsageEvent =
   | { type: "progress"; scanned: number }
+  | { type: "partial"; scanned: number; folder: UsageFolder }
   | { type: "folder"; folder: UsageFolder }
   | { type: "error"; error: string };
