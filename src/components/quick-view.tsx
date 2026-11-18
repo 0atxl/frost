@@ -14,6 +14,7 @@ export function QuickView({
   onChange,
   onOpen,
   onCopyPath,
+  allowOpenWith,
   line,
 }: {
   file: FileEntry | null;
@@ -21,6 +22,7 @@ export function QuickView({
   onChange: (file: FileEntry | null) => void;
   onOpen: (path: string) => void;
   onCopyPath: (path: string) => void;
+  allowOpenWith?: boolean;
   line?: number;
 }) {
   const [viewport, setViewport] = useState({
@@ -119,6 +121,7 @@ export function QuickView({
           large
           onOpen={onOpen}
           onCopyPath={onCopyPath}
+          allowOpenWith={allowOpenWith}
           line={line}
           onMediaSize={(width, height) => {
             if (file && width > 0 && height > 0)

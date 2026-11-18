@@ -13,6 +13,7 @@ import type {
 } from "../../shared/types";
 import { OperationCanceled, type ConflictAnswer, type ControlAction, type OperationEvent, type OperationProgress } from "../../shared/progress";
 import type { UsageCursor, UsageEvent } from "../../shared/space-usage";
+import type { CollectionAddOutcome, CollectionAddResult, CollectionEvent, CollectionSummary } from "../../shared/collections";
 import type { FolderWatchEvent } from "../../shared/folder-watch";
 export type OnProgress = (progress: OperationProgress, measuredAt: number) => void;
 let token = "";
@@ -199,6 +200,66 @@ export const api = {
     request<TextPreview>(`/api/text?${new URLSearchParams({ path })}`, {
       signal,
     }),
+  listCollections: (signal?: AbortSignal) =>
+    request<CollectionSummary[]>("/api/collections", { signal }),
+  async collection(id: string, signal: AbortSignal, update: (events: CollectionEvent[]) => void) {
+    const response = await responseFor(`/api/collections?${new URLSearchParams({ id })}`, { signal });
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("Collection updates are unavailable.");
+    const decoder = new TextDecoder();
+    let pending = "";
+    try {
+      while (true) {
+        const { value, done } = await reader.read();
+        signal.throwIfAborted();
+        if (done) break;
+        pending += decoder.decode(value, { stream: true });
+        const lines = pending.split("\n");
+        pending = lines.pop()!;
+        if (lines.length) update(lines.map((line) => JSON.parse(line)));
+      }
+      if (pending) throw new Error("The collection connection closed before all updates arrived.");
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  },
+  createCollection: (name: string) =>
+    post<CollectionSummary>("/api/collections", { action: "create", name }),
+  deleteCollection: (id: string) =>
+    post<{ ok: boolean }>("/api/collections", { action: "delete", id }),
+  removeCollectionReference: (id: string, path: string) =>
+    post<{ ok: boolean }>("/api/collections", { action: "remove", id, path }),
+  async addToCollection(id: string, sources: string[]): Promise<CollectionAddOutcome> {
+    const result: CollectionAddOutcome = { added: 0, errors: [] };
+    const encoder = new TextEncoder();
+    let batch: string[] = [];
+    let bytes = 0;
+    async function submit(notSubmitted: number) {
+      try {
+        const saved = await post<CollectionAddResult>("/api/collections", { action: "add", id, paths: batch });
+        result.added += saved.added;
+        result.errors.push(...saved.errors);
+        batch = [];
+        bytes = 0;
+        return true;
+      } catch (error) {
+        result.interruption = { message: (error as Error).message, unconfirmed: batch.length, notSubmitted };
+        return false;
+      }
+    }
+    for (let index = 0; index < sources.length; index++) {
+      const source = sources[index];
+      const size = encoder.encode(JSON.stringify(source)).length + 1;
+      if (batch.length && (batch.length === 500 || bytes + size > 60 * 1024)) {
+        if (!await submit(sources.length - index)) return result;
+      }
+      batch.push(source);
+      bytes += size;
+    }
+    if (batch.length) await submit(0);
+    return result;
+  },
   mkdir: (parent: string, name: string) =>
     post<FileEntry>("/api/folders", { parent, name }),
   rename: (path: string, name: string) =>

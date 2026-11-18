@@ -21,6 +21,7 @@ import {
   Archive,
   ArrowDown,
   ArrowUp,
+  BookmarkPlus,
   Check,
   Copy,
   ExternalLink,
@@ -63,6 +64,7 @@ export type FileAction =
   | "cut"
   | "move"
   | "copy-path"
+  | "add-to-collection"
   | "compress"
   | "extract"
   | "pin"
@@ -93,6 +95,7 @@ const actions: {
   { id: "cut", label: "Cut", icon: Scissors, shortcut: "Ctrl X" },
   { id: "move", label: "Move to…", icon: MoveRight },
   { id: "copy-path", label: "Copy path", icon: Link2 },
+  { id: "add-to-collection", label: "Add to collection…", icon: BookmarkPlus },
   { id: "trash", label: "Move to Trash", icon: Trash2, shortcut: "Del" },
 ];
 export function fileActionsFor(
@@ -134,6 +137,8 @@ export function fileActionDisabled(
 ) {
   if (action === "space-usage")
     return files.some((file) => !file.accessible || file.isSymlink);
+  if (action === "add-to-collection")
+    return !files.some((file) => file.kind !== "folder");
   if (busy && ["rename", "copy", "cut", "move", "trash", "compress", "extract"].includes(action))
     return true;
   if (action === "compress" || action === "extract")

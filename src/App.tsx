@@ -16,6 +16,8 @@ import {
   Monitor,
   ArrowRight,
   ArrowUp,
+  Bookmark,
+  BookmarkPlus,
   Check,
   ChevronLeft,
   ChevronRight,
@@ -90,6 +92,8 @@ import { OperationActivity, OperationDetails, OperationStatus, TransferConflictD
 import { SpaceUsagePane, UsageStatus } from "./components/space-usage";
 import { useSpaceUsage } from "./lib/use-space-usage";
 import { useFolderRefresh } from "./lib/use-folder-refresh";
+import { useCollections } from "./lib/use-collections";
+import { CollectionDialog, CollectionsPane, type CollectionAction } from "./components/collections";
 import type { UsageItem } from "../shared/space-usage";
 
 interface Pin {
@@ -213,6 +217,14 @@ export function App({
     [trash, setTrash] = useState<TrashEntry[]>([]),
     [trashLoading, setTrashLoading] = useState(false),
     [trashError, setTrashError] = useState("");
+  const [showCollections, setShowCollections] = useState(false);
+  const [collectionAction, setCollectionAction] = useState<CollectionAction | null>(null);
+  const browsingFiles = !showTrash && !showCollections && !analyzing;
+  const collections = useCollections(
+    !!session && (showCollections || collectionAction?.type === "add"),
+    showCollections,
+    revision,
+  );
   const [previewWidth, setPreviewWidth] = useState(() =>
     readStorage("frost:inspector-width", 280),
   );
@@ -294,8 +306,8 @@ export function App({
   const folderRefresh = useFolderRefresh({
     path: session ? path : "",
     hidden: listHidden,
-    enabled: !analyzing && !showTrash,
-    paused: !!busy || !!editDialog || !!deletion || editingPath || !!purgeItems || changeKey,
+    enabled: browsingFiles,
+    paused: !!busy || !!editDialog || !!deletion || !!collectionAction || editingPath || !!purgeItems || changeKey,
     revision,
     onStart: () => {
       if (!listing) {
@@ -354,6 +366,8 @@ export function App({
       else usage.close();
       setNavIndex(Number(event.state?.frostIndex) || 0);
       setShowTrash(false);
+      setShowCollections(false);
+      setQuickLook(null);
       setEditingPath(false);
       if (listing && next === currentPath) {
         if (!root) focusFileList();
@@ -450,6 +464,7 @@ export function App({
       setRevealPath(null);
       setRevealedHiddenFolder(null);
       setShowTrash(false);
+      setShowCollections(false);
       setEditingPath(false);
       if (window.innerWidth <= 600) setSidebar(false);
       setQuickLook(null);
@@ -494,6 +509,7 @@ export function App({
     [listing, query, sort, direction],
   );
   function openSpaceUsage(root: string) {
+    if (!browsingFiles) return;
     const index = navIndex + 1;
     history.current = [...history.current.slice(0, index), currentPath];
     setNavIndex(index);
@@ -506,7 +522,26 @@ export function App({
     if (window.history.state?.frostUsage)
       window.history.replaceState({ frostIndex: navIndex }, "");
     usage.close();
+    setShowCollections(false);
+    setQuickLook(null);
     setShowTrash(true);
+  }
+  function openCollections() {
+    if (window.history.state?.frostUsage)
+      window.history.replaceState({ frostIndex: navIndex }, "");
+    usage.close();
+    setShowTrash(false);
+    setQuickLook(null);
+    setEditingPath(false);
+    setActionsPage("main");
+    setShowCollections(true);
+    document.title = "Collections · Frost";
+    if (window.innerWidth <= 600) setSidebar(false);
+  }
+  function closeCollections() {
+    setQuickLook(null);
+    setShowCollections(false);
+    focusFileList();
   }
   function returnToFiles() {
     usage.close();
@@ -516,19 +551,26 @@ export function App({
   function revealUsageItem(item: UsageItem) {
     if (!usage.view) return;
     const parent = usage.view.path;
-    const target = (parent === "/" ? "" : parent) + "/" + item.name;
+    revealItem((parent === "/" ? "" : parent) + "/" + item.name, item.name);
+  }
+  function revealItem(target: string, name: string) {
+    const parent = target.slice(0, target.lastIndexOf("/")) || "/";
     go(parent);
-    pendingSelection.current = { path: target, name: item.name, reveal: true };
-    if (!hidden && item.name.startsWith(".")) setRevealedHiddenFolder(parent);
+    pendingSelection.current = { path: target, name, reveal: true };
+    if (!hidden && name.startsWith(".")) setRevealedHiddenFolder(parent);
   }
   function changeHidden(value: boolean) {
     setRevealedHiddenFolder(null);
     setHidden(value);
   }
   const selectedFiles = useMemo(
-    () => listing?.entries.filter((file) => selected.has(file.path)) || [],
-    [listing, selected],
+    () => browsingFiles ? listing?.entries.filter((file) => selected.has(file.path)) || [] : [],
+    [browsingFiles, listing, selected],
   );
+  const collectionReferences = collections.details?.data?.references;
+  const quickViewFiles = useMemo(() => showCollections
+    ? collectionReferences?.flatMap((item) => item.status === "available" ? [item.file] : []) ?? []
+    : visible.filter((file) => file.kind !== "folder"), [showCollections, collectionReferences, visible]);
   const focusedFile = selectedFiles.length === 1 ? selectedFiles[0] : null;
   const cutPaths = useMemo(
     () =>
@@ -608,7 +650,7 @@ export function App({
     type: EditDialog["type"],
     files: FileEntry[] = selectedFiles,
   ) {
-    if (busy) return;
+    if (busy || !browsingFiles) return;
     if (
       type === "folder"
         ? listing?.readOnly
@@ -628,8 +670,12 @@ export function App({
     });
   }
   function handleAction(action: FileAction, files = selectedFiles) {
-    if (!files.length || fileActionDisabled(action, files, listing?.readOnly, !!busy))
+    if (!browsingFiles || !files.length || fileActionDisabled(action, files, listing?.readOnly, !!busy))
       return;
+    if (action === "add-to-collection") {
+      setCollectionAction({ type: "add", paths: files.filter((file) => file.kind !== "folder").map((file) => file.path) });
+      return;
+    }
     const file = files[0];
     if (action === "space-usage") openSpaceUsage(file.path);
     if (action === "compress" || action === "extract") {
@@ -752,7 +798,7 @@ export function App({
     }
   }
   function beginDeletion(items: DeletionDialog["items"], permanent: boolean) {
-    if (busy || deletion || !items.length) return;
+    if (busy || deletion || showCollections || !items.length) return;
     const focused = document.activeElement;
     deletionOrigin.current = focused instanceof HTMLElement ? focused : null;
     setDeletion({ items, permanent });
@@ -843,7 +889,7 @@ export function App({
     }
   }
   async function paste() {
-    if (!clipboard || busy || !listing || listing.readOnly) return;
+    if (!browsingFiles || !clipboard || busy || !listing || listing.readOnly) return;
     await transfer(clipboard.files, currentPath, clipboard.mode);
   }
   async function submitEdit(event: FormEvent) {
@@ -891,6 +937,7 @@ export function App({
     const key = (event: globalThis.KeyboardEvent) => {
       if (
         editDialog ||
+        collectionAction ||
         deletion ||
         purgeItems ||
         shortcuts ||
@@ -915,6 +962,7 @@ export function App({
           setQuickLook(null);
           return;
         }
+        if (showCollections) return;
         setSelected(new Set());
         setQuery("");
         return;
@@ -928,9 +976,8 @@ export function App({
         }
         if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
           event.preventDefault();
-          const files = visible.filter((f) => f.kind !== "folder"),
-            index = files.findIndex((f) => f.path === quickLook.path);
-          const next = files[index + (event.key === "ArrowLeft" ? -1 : 1)];
+          const index = quickViewFiles.findIndex((f) => f.path === quickLook.path);
+          const next = quickViewFiles[index + (event.key === "ArrowLeft" ? -1 : 1)];
           if (index >= 0 && next) {
             setFindLine(null);
             setQuickLook(next);
@@ -938,6 +985,7 @@ export function App({
         }
         return;
       }
+      if (showCollections) return;
       const mod = event.ctrlKey || event.metaKey;
       if (mod && event.key.toLowerCase() === "k" && !showTrash) {
         event.preventDefault();
@@ -1021,7 +1069,7 @@ export function App({
       </div>
     );
 
-  const title = showTrash
+  const title = showCollections ? "Collections" : showTrash
     ? "Trash"
     : toolbarPath === session.home
       ? "Home"
@@ -1047,6 +1095,7 @@ export function App({
       : editDialog?.type === "rename"
         ? "Rename item"
         : "Move to a folder";
+  const collectionCount = collections.details?.data?.count ?? collections.current?.count;
 
   return (
     <TooltipProvider delayDuration={350}>
@@ -1077,10 +1126,10 @@ export function App({
                     key={place.path}
                     className={cn(
                       "nav-item",
-                      !showTrash && toolbarPath === place.path && "active",
+                      !showTrash && !showCollections && toolbarPath === place.path && "active",
                     )}
                     aria-current={
-                      !showTrash && toolbarPath === place.path
+                      !showTrash && !showCollections && toolbarPath === place.path
                         ? "page"
                         : undefined
                     }
@@ -1100,7 +1149,7 @@ export function App({
                     key={pin.path}
                     className={cn(
                       "nav-item",
-                      !showTrash && toolbarPath === pin.path && "active",
+                      !showTrash && !showCollections && toolbarPath === pin.path && "active",
                     )}
                     onClick={() => go(pin.path)}
                     title={pin.path}
@@ -1119,7 +1168,7 @@ export function App({
                     key={device.id}
                     className={cn(
                       "nav-item",
-                      !showTrash && device.path === toolbarPath && "active",
+                      !showTrash && !showCollections && device.path === toolbarPath && "active",
                     )}
                     disabled={!device.path}
                     title={
@@ -1140,6 +1189,14 @@ export function App({
               </div>
             )}
             <div className="sidebar-bottom">
+              <button
+                className={cn("nav-item", showCollections && "active")}
+                aria-current={showCollections ? "page" : undefined}
+                onClick={openCollections}
+              >
+                <Bookmark size={15} />
+                <span>Collections</span>
+              </button>
               <button
                 className={cn("nav-item", showTrash && "active")}
                 onClick={showTrashFolder}
@@ -1174,9 +1231,9 @@ export function App({
                 <Button
                   size="icon"
                   aria-label="Back"
-                  disabled={navIndex <= 0 && !showTrash && !analyzing}
+                  disabled={navIndex <= 0 && !showTrash && !analyzing && !showCollections}
                   onClick={() =>
-                    analyzing ? returnToFiles() : showTrash ? setShowTrash(false) : window.history.back()
+                    showCollections ? closeCollections() : analyzing ? returnToFiles() : showTrash ? setShowTrash(false) : window.history.back()
                   }
                 >
                   <ChevronLeft />
@@ -1186,7 +1243,7 @@ export function App({
                 <Button
                   size="icon"
                   aria-label="Forward"
-                  disabled={navIndex >= navLength - 1 || showTrash || analyzing}
+                  disabled={navIndex >= navLength - 1 || !browsingFiles}
                   onClick={() => window.history.forward()}
                 >
                   <ChevronRight />
@@ -1196,7 +1253,7 @@ export function App({
                 <Button
                   size="icon"
                   aria-label="Parent folder"
-                  disabled={usage.view ? usage.view.path === usage.view.root : !listing?.parent || showTrash}
+                  disabled={usage.view ? usage.view.path === usage.view.root : !listing?.parent || !browsingFiles}
                   onClick={() => usage.view
                     ? usage.show(usage.view.path.slice(0, usage.view.path.lastIndexOf("/")) || "/")
                     : listing?.parent && go(listing.parent)}
@@ -1259,12 +1316,14 @@ export function App({
               <nav
                 ref={crumbsRef}
                 className="path-breadcrumbs"
-                aria-label="Folder path"
+                aria-label={showCollections ? "Current view" : "Folder path"}
                 onClick={(event) => {
-                  if (event.target === event.currentTarget) editPath();
+                  if (!showCollections && event.target === event.currentTarget) editPath();
                 }}
               >
-                {showTrash ? (
+                {showCollections ? (
+                  <span>Collections</span>
+                ) : showTrash ? (
                   <span>Trash</span>
                 ) : (
                   (() => {
@@ -1314,8 +1373,15 @@ export function App({
               </nav>
             )}
             <div className="toolbar-actions">
-              {!showTrash && !analyzing && (
+              {browsingFiles && (
                 <>
+                  {selectedFiles.some((file) => file.kind !== "folder") && (
+                    <Tip label="Add to collection">
+                      <Button size="icon" aria-label="Add selected files to collection" onClick={() => handleAction("add-to-collection")}>
+                        <BookmarkPlus />
+                      </Button>
+                    </Tip>
+                  )}
                   <Tip label="Find files or contents (Ctrl K)">
                     <Button
                       size="sm"
@@ -1361,7 +1427,7 @@ export function App({
                   >
                     {actionsPage === "main" ? (
                       <>
-                        {!showTrash && !analyzing && (
+                        {browsingFiles && (
                           <>
                             <Dropdown.Item
                               className="menu-item"
@@ -1440,8 +1506,8 @@ export function App({
                         )}
                         <Dropdown.Item
                           className="menu-item"
-                          disabled={analyzing || loading || !!busy}
-                          onSelect={refresh}
+                          disabled={showCollections ? collections.catalog.loading : analyzing || loading || !!busy}
+                          onSelect={showCollections ? collections.refresh : refresh}
                         >
                           <RefreshCw size={15} />
                           <span>Refresh</span>
@@ -1449,7 +1515,7 @@ export function App({
                         <Dropdown.Separator className="menu-separator" />
                         <Dropdown.CheckboxItem
                           className="menu-item"
-                          disabled={analyzing}
+                          disabled={analyzing || showCollections}
                           checked={listHidden}
                           onCheckedChange={changeHidden}
                         >
@@ -1480,6 +1546,13 @@ export function App({
                           <Sun size={15} />
                           <span>Appearance</span>
                           <ChevronRight size={14} />
+                        </Dropdown.Item>
+                        <Dropdown.Item
+                          className="menu-item"
+                          onSelect={openCollections}
+                        >
+                          <Bookmark size={15} />
+                          <span>Collections</span>
                         </Dropdown.Item>
                         <Dropdown.Item
                           className="menu-item"
@@ -1541,7 +1614,7 @@ export function App({
                               ? "Lock after inactivity"
                               : "Selected items"}
                         </Dropdown.Label>
-                        {actionsPage === "selection" ? (
+                        {actionsPage === "selection" && browsingFiles ? (
                           fileActionsFor(
                             focusedFile || undefined,
                             selectedFiles.length,
@@ -1642,7 +1715,7 @@ export function App({
                   </Dropdown.Content>
                 </Dropdown.Portal>
               </Dropdown.Root>
-              {!showTrash && !analyzing && (
+              {browsingFiles && (
                 <>
                   <Tip label={preview ? "Hide inspector" : "Show inspector"}>
                     <Button
@@ -1720,7 +1793,20 @@ export function App({
                 deleteItem={deleteUsageItem}
               />
             )}
-            {showTrash ? (
+            {showCollections ? (
+              <CollectionsPane
+                catalog={collections.catalog}
+                current={collections.current}
+                details={collections.details}
+                select={collections.select}
+                refresh={collections.refresh}
+                create={() => setCollectionAction({ type: "create" })}
+                deleteCollection={(collection) => setCollectionAction({ type: "delete", collection })}
+                removed={collections.removed}
+                preview={(file) => { setFindLine(null); setQuickLook(file); }}
+                reveal={revealItem}
+              />
+            ) : showTrash ? (
               <section className="trash-view">
                 <div className="trash-heading">
                   <p className="trash-intro">
@@ -1932,19 +2018,19 @@ export function App({
               </div>
             )}
           </div>
-          {(!preview || showTrash || analyzing) && (
+          {(!preview || !browsingFiles) && (
             <OperationActivity operations={operations} floating theme={effectiveTheme} home={session.home} />
           )}
           <footer className="statusbar">
-            <span className="status-folder" title={toolbarPath}>
+            <span className="status-folder" title={showCollections ? undefined : toolbarPath}>
               {title}
-              {!showTrash && !analyzing && listing?.readOnly && (
+              {browsingFiles && listing?.readOnly && (
                 <span className="readonly-label">
                   <LockKeyhole size={10} />
                   Read-only
                 </span>
               )}
-              {!showTrash && !analyzing && (refreshError || folderRefresh.notice) && (
+              {browsingFiles && (refreshError || folderRefresh.notice) && (
                 <Tip label={refreshError
                   ? `${refreshError} The last listing is still shown. Use Refresh to try again.`
                   : folderRefresh.notice}>
@@ -1952,7 +2038,7 @@ export function App({
                 </Tip>
               )}
             </span>
-            <OperationStatus operations={operations} inspector={preview && !showTrash && !analyzing} />
+            <OperationStatus operations={operations} inspector={preview && browsingFiles} />
             <span className="status-count" aria-live="polite">
               {usage.view ? <UsageStatus view={usage.view} /> : busy && !["Copying files", "Moving files", "Creating ZIP", "Extracting archive"].includes(busy) ? (
                 <>
@@ -1961,6 +2047,8 @@ export function App({
                 </>
               ) : showTrash ? (
                 `${trash.length} items`
+              ) : showCollections ? (
+                collectionCount === undefined ? "" : `${collectionCount} ${collectionCount === 1 ? "reference" : "references"}`
               ) : selected.size ? (
                 `${selected.size} of ${visible.length.toLocaleString()} selected`
               ) : (
@@ -1972,6 +2060,17 @@ export function App({
       </div>
       <OperationDetails operations={operations} />
       <TransferConflictDialog operations={operations} />
+      {collectionAction && (
+        <CollectionDialog
+          action={collectionAction}
+          catalog={collections.catalog}
+          refresh={collections.refresh}
+          close={() => setCollectionAction(null)}
+          created={collections.created}
+          deleted={collections.deleted}
+          added={(id) => { collections.select(id); collections.refresh(); }}
+        />
+      )}
       <Dialog
         open={!!editDialog}
         onOpenChange={(value) => {
@@ -2197,13 +2296,14 @@ export function App({
       <QuickView
         file={quickLook}
         line={findLine?.path === quickLook?.path ? findLine?.line : undefined}
-        files={visible.filter((file) => file.kind !== "folder")}
+        files={quickViewFiles}
         onChange={(file) => {
           setFindLine(null);
           setQuickLook(file);
         }}
         onOpen={go}
         onCopyPath={copyPath}
+        allowOpenWith={!showCollections}
       />
       <Dialog open={shortcuts} onOpenChange={setShortcuts}>
         <DialogContent>

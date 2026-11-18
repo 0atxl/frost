@@ -5,6 +5,7 @@ import {
 } from "node:http";
 import * as fs from "node:fs/promises";
 import { createReadStream } from "node:fs";
+import { once } from "node:events";
 import path from "node:path";
 import os from "node:os";
 import { timingSafeEqual } from "node:crypto";
@@ -19,6 +20,8 @@ import { OperationJobs } from "./progress.js";
 import { SpaceUsage } from "./space-usage.js";
 import { FolderWatches } from "./folder-watch.js";
 import { deleteFiles } from "./deletion.js";
+import { Collections } from "./collections.js";
+import type { CollectionEvent } from "../shared/collections.js";
 import type { DeletionTarget, Session } from "../shared/types.js";
 
 export interface AppOptions {
@@ -126,8 +129,10 @@ export async function createApp(options: AppOptions) {
   const operationJobs = new OperationJobs();
   const spaceUsage = new SpaceUsage(files, lock);
   const folderWatches = new FolderWatches(files, lock);
+  const collections = new Collections(files);
   let searchJobs = 0;
   let listJobs = 0;
+  let collectionJobs = 0;
   const server = createServer(async (req, res) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
@@ -327,6 +332,49 @@ export async function createApp(options: AppOptions) {
           json(res, await desktopFiles.listTrash());
           return;
         }
+        if (req.method === "GET" && url.pathname === "/api/collections") {
+          const id = url.searchParams.get("id");
+          if (id === null) {
+            const catalog = await collections.list();
+            authorize();
+            json(res, catalog);
+            return;
+          }
+          const detail = await collections.detail(id);
+          authorize();
+          if (res.destroyed) return;
+          res.writeHead(200, {
+            "Content-Type": "application/x-ndjson; charset=utf-8",
+            "Cache-Control": "no-store, no-transform",
+            "X-Accel-Buffering": "no",
+          });
+          res.write(JSON.stringify({ type: "detail", detail } satisfies CollectionEvent) + "\n");
+          if (collectionJobs >= 3 || !detail.references.length) {
+            res.end();
+            return;
+          }
+          const controller = new AbortController();
+          const stop = () => {
+            controller.abort();
+            if (!res.destroyed) res.destroy();
+          };
+          res.once("close", stop);
+          lock.streams.set(stop, cookie);
+          collectionJobs++;
+          try {
+            await collections.loadMetadata(detail, controller.signal, async (event) => {
+              authorize();
+              if (!res.destroyed && !res.write(JSON.stringify(event) + "\n"))
+                await once(res, "drain", { signal: controller.signal });
+            });
+            if (!res.destroyed) res.end();
+          } finally {
+            collectionJobs--;
+            lock.streams.delete(stop);
+            res.off("close", stop);
+          }
+          return;
+        }
         if (req.method === "GET" && url.pathname === "/api/thumbnail") {
           const file = await files.regularFile(input);
           const entry = await files.entry(file);
@@ -425,6 +473,24 @@ export async function createApp(options: AppOptions) {
         }
         if (req.method === "POST") {
           const data = await body(req);
+          if (url.pathname === "/api/collections") {
+            switch (data.action) {
+              case "create":
+                json(res, await collections.create(string(data.name), authorize), 201);
+                return;
+              case "add":
+                json(res, await collections.add(string(data.id), paths(data.paths), authorize));
+                return;
+              case "remove":
+                json(res, await collections.remove(string(data.id), string(data.path), authorize));
+                return;
+              case "delete":
+                json(res, await collections.delete(string(data.id), authorize));
+                return;
+              default:
+                throw new FileError("Choose a collection action.");
+            }
+          }
           if (url.pathname === "/api/space-usage") {
             await spaceUsage.stream(res, cookie, data);
             return;

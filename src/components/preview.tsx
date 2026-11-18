@@ -182,6 +182,7 @@ export function Preview({
   hasNext = false,
   onMediaSize,
   onDetailsChange,
+  allowOpenWith = true,
   selectionCount = 0,
   folder,
   line,
@@ -201,6 +202,7 @@ export function Preview({
   hasNext?: boolean;
   onMediaSize?: (width: number, height: number) => void;
   onDetailsChange?: (open: boolean) => void;
+  allowOpenWith?: boolean;
 }) {
   const [details, setDetails] = useState(false);
   return (
@@ -251,7 +253,7 @@ export function Preview({
                 <Info />
               </Button>
             </Tip>
-            {file && file.kind !== "folder" && (
+            {allowOpenWith && file && file.kind !== "folder" && (
               <OpenWithButton key={file.path} file={file} />
             )}
           </div>

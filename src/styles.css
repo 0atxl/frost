@@ -1274,7 +1274,8 @@
     gap: 6px;
     margin-top: 20px;
   }
-  .deletion-errors {
+  .deletion-errors,
+  .collection-errors {
     display: grid;
     gap: 10px;
     max-height: 35vh;
@@ -1285,11 +1286,13 @@
     border: 1px solid var(--line);
     border-radius: 6px;
   }
-  .deletion-errors li {
+  .deletion-errors li,
+  .collection-errors li {
     display: grid;
     gap: 2px;
   }
-  .deletion-errors li > span {
+  .deletion-errors li > span,
+  .collection-errors li > span {
     color: var(--muted);
   }
   .transfer-conflict {
@@ -1399,6 +1402,108 @@
     min-width: 0;
     overflow: auto;
     padding: 16px;
+  }
+  .collections-view {
+    display: flex;
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    flex-direction: column;
+  }
+  .collections-view:focus {
+    outline: none;
+  }
+  .collections-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--line);
+  }
+  .collections-toolbar select,
+  .dialog-field select {
+    min-width: 0;
+    border: 1px solid var(--line-strong);
+    border-radius: 5px;
+    background: var(--bg);
+    color: var(--text);
+    padding: 6px 8px;
+    font-size: 13px;
+  }
+  .collections-toolbar select {
+    max-width: min(260px, 100%);
+  }
+  .collections-message {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    flex: 1;
+    gap: 8px;
+    padding: 16px;
+    font-size: 13px;
+    color: var(--muted);
+    text-align: center;
+  }
+  .collections-error,
+  .collection-dialog-status {
+    margin: 8px 12px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .collections-error {
+    color: var(--danger);
+  }
+  .collection-items {
+    padding: 0 12px;
+  }
+  .collection-item {
+    display: grid;
+    grid-template-columns: 40px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    min-height: 54px;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .collection-icon {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 36px;
+    border-radius: 4px;
+    overflow: hidden;
+    background: var(--surface-raised);
+  }
+  .collection-icon img {
+    width: 40px;
+    height: 36px;
+    object-fit: contain;
+  }
+  .collection-icon .file-icon {
+    width: 20px;
+    height: 20px;
+  }
+  .collection-item-info {
+    display: grid;
+    gap: 2px;
+    overflow-wrap: anywhere;
+    font-size: 13px;
+  }
+  .collection-path,
+  .collection-unavailable {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .collection-path {
+    user-select: text;
+  }
+  .collection-unavailable {
+    color: var(--danger);
+  }
+  .collection-item-actions {
+    display: flex;
+    gap: 2px;
   }
   .trash-intro {
     font-size: 12px;

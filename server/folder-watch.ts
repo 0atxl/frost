@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 import { constants, watch, type FSWatcher } from "node:fs";
 import type { ServerResponse } from "node:http";
-import { FileError, FileSystem, readMounts } from "./filesystem.js";
+import { FileError, FileSystem, isRemoteFileSystem, readMounts } from "./filesystem.js";
 import type { AppLock } from "./auth.js";
 import type { FolderWatchEvent } from "../shared/folder-watch.js";
 
@@ -9,8 +9,6 @@ const MAX_WATCHES = 8;
 const MAX_STARTING = 3;
 const COALESCE_MS = 250;
 const fallback = "Automatic refresh is unavailable. Use Refresh or refocus Frost.";
-// Native notifications on these mounts may miss remote changes or block setup.
-const remoteFileSystem = /^(?:fuse(?:\.|$)|nfs\d*$|cifs$|smb3?$|9p$|afs$|ceph$|glusterfs$|autofs$)/;
 
 export class FolderWatches {
   private views = new Map<string, { cookie: string; stop: () => void }>();
@@ -115,7 +113,7 @@ export class FolderWatches {
         const mount = mounts.find(({ path }) =>
           folder === path || folder.startsWith(path === "/" ? "/" : path + "/"),
         );
-        return !mount || !remoteFileSystem.test(mount.fileSystem);
+        return !mount || !isRemoteFileSystem(mount.fileSystem);
       };
       // Check lexical mountpoints before resolving an unavailable network share.
       if (!local(expanded)) { unavailable(); return; }

@@ -151,7 +151,7 @@ async function exists(p: string) {
     throw error;
   }
 }
-async function mapLimit<T, R>(
+export async function mapLimit<T, R>(
   items: T[],
   limit: number,
   task: (item: T) => Promise<R>,
@@ -173,6 +173,10 @@ async function mapLimit<T, R>(
   if (failure?.status === "rejected") throw failure.reason;
   signal?.throwIfAborted();
   return results;
+}
+
+export function isRemoteFileSystem(fileSystem: string) {
+  return /^(?:fuse(?:\.|$)|nfs\d*$|cifs$|smb3?$|9p$|afs$|ceph$|glusterfs$|autofs$)/.test(fileSystem);
 }
 
 let mountCache: { at: number; mounts: { path: string; ro: boolean; fileSystem: string }[] } = {
