@@ -12,6 +12,7 @@ import type {
 } from "../../shared/types";
 import { OperationCanceled, type ControlAction, type OperationEvent, type OperationProgress } from "../../shared/progress";
 import type { UsageCursor, UsageEvent } from "../../shared/space-usage";
+import type { FolderWatchEvent } from "../../shared/folder-watch";
 export type OnProgress = (progress: OperationProgress, measuredAt: number) => void;
 let token = "";
 async function responseFor(url: string, options?: RequestInit) {
@@ -81,6 +82,40 @@ async function operation<T>(url: string, data: Record<string, unknown>, onProgre
   }
 }
 export const api = {
+  async watchFolder(
+    id: string,
+    path: string,
+    signal: AbortSignal,
+    update: (event: FolderWatchEvent) => void,
+  ) {
+    const response = await responseFor(
+      `/api/folder-watch?${new URLSearchParams({ id, path })}`,
+      { signal },
+    );
+    const reader = response.body?.getReader();
+    if (!reader) throw new Error("Folder updates are unavailable.");
+    const decoder = new TextDecoder();
+    let pending = "";
+    try {
+      while (true) {
+        const chunk = await reader.read();
+        signal.throwIfAborted();
+        if (chunk.done) throw new Error("The folder update connection closed.");
+        pending += decoder.decode(chunk.value, { stream: true });
+        let end: number;
+        while ((end = pending.indexOf("\n")) >= 0) {
+          const event: FolderWatchEvent = JSON.parse(pending.slice(0, end));
+          pending = pending.slice(end + 1);
+          signal.throwIfAborted();
+          update(event);
+          if (event.type === "unavailable") return;
+        }
+      }
+    } finally {
+      await reader.cancel().catch(() => {});
+      reader.releaseLock();
+    }
+  },
   async spaceUsage(
     input: { id: string; path: string; start: boolean; cursor?: UsageCursor },
     signal: AbortSignal,

@@ -1,12 +1,21 @@
 import {
+  Component,
+  createRef,
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type MouseEvent,
   type KeyboardEvent,
+  type RefObject,
 } from "react";
-import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  defaultRangeExtractor,
+  useVirtualizer,
+  type Range,
+} from "@tanstack/react-virtual";
 import * as Context from "@radix-ui/react-context-menu";
 import {
   Archive,
@@ -213,7 +222,105 @@ interface Props {
   revealPath: string | null;
   onRevealed: () => void;
 }
-export function FileBrowser({
+interface FileFocusSnapshot {
+  path: string;
+  button: HTMLButtonElement;
+  version: number;
+}
+
+export class FileBrowser extends Component<
+  Props,
+  { focusedPath: string | null },
+  FileFocusSnapshot | null
+> {
+  state = { focusedPath: null as string | null };
+  private browserRef = createRef<HTMLElement>();
+  private focusVersion = 0;
+
+  private trackFocus = (event: FocusEvent) => {
+    const target = event.target;
+    // Falling back to the document after removal is not a new focus owner.
+    if (target instanceof Element && target !== document.body && target !== document.documentElement)
+      this.focusVersion++;
+    const path =
+      target instanceof HTMLButtonElement &&
+      target.matches(".file-select") && this.browserRef.current?.contains(target)
+        ? target.closest<HTMLElement>("[data-file-path]")?.dataset.filePath ?? null
+        : null;
+    this.setState((previous) =>
+      previous.focusedPath === path ? null : { focusedPath: path },
+    );
+  };
+
+  componentDidMount() {
+    document.addEventListener("focusin", this.trackFocus, true);
+  }
+
+  componentWillUnmount() {
+    document.removeEventListener("focusin", this.trackFocus, true);
+  }
+
+  getSnapshotBeforeUpdate(previous: Props): FileFocusSnapshot | null {
+    // Capture the actual owner before React can detach or move the button.
+    // A remembered path alone could restore focus after a deliberate blur.
+    if (
+      previous.directoryEntries === this.props.directoryEntries ||
+      previous.currentPath !== this.props.currentPath ||
+      previous.view !== this.props.view ||
+      previous.query !== this.props.query ||
+      previous.sort !== this.props.sort ||
+      previous.direction !== this.props.direction ||
+      previous.hidden !== this.props.hidden
+    )
+      return null;
+    const button = document.activeElement;
+    if (
+      !(button instanceof HTMLButtonElement) ||
+      !button.matches(".file-select") ||
+      !this.browserRef.current?.contains(button)
+    )
+      return null;
+    const path = button.closest<HTMLElement>("[data-file-path]")?.dataset.filePath;
+    return path ? { path, button, version: this.focusVersion } : null;
+  }
+
+  componentDidUpdate(
+    _previous: Props,
+    _state: { focusedPath: string | null },
+    snapshot: FileFocusSnapshot | null,
+  ) {
+    if (!snapshot || snapshot.version !== this.focusVersion) return;
+    const browser = this.browserRef.current;
+    const active = document.activeElement;
+    if (
+      !browser ||
+      active === snapshot.button ||
+      (active && active !== document.body && active !== document.documentElement) ||
+      document.querySelector('[role="dialog"],[role="alertdialog"],[role="menu"]')
+    )
+      return;
+    const index = this.props.files.findIndex((file) => file.path === snapshot.path);
+    const target =
+      index < 0
+        ? browser
+        : browser.querySelector<HTMLButtonElement>(`[data-file-index="${index}"]`);
+    // The child has already anchored the viewport. Recover only displaced
+    // focus, without scrolling or selecting a replacement for a removed file.
+    target?.focus({ preventScroll: true });
+  }
+
+  render() {
+    return (
+      <FileBrowserContents
+        {...this.props}
+        browserRef={this.browserRef}
+        focusedPath={this.state.focusedPath}
+      />
+    );
+  }
+}
+
+function FileBrowserContents({
   files,
   directoryEntries,
   view,
@@ -247,17 +354,73 @@ export function FileBrowser({
   onSpaceUsage,
   revealPath,
   onRevealed,
-}: Props) {
+  browserRef,
+  focusedPath,
+}: Props & {
+  browserRef: RefObject<HTMLElement | null>;
+  focusedPath: string | null;
+}) {
   const scrollRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const columns =
     view === "list" ? 1 : Math.max(1, Math.floor(((width || 800) - 24) / 104));
+  const rowKey = useCallback(
+    (index: number) => files[index * columns]?.path ?? index,
+    [files, columns],
+  );
+  const focusedIndex = focusedPath === null
+    ? -1
+    : files.findIndex((file) => file.path === focusedPath);
+  const focusedRow = focusedIndex < 0 ? -1 : Math.floor(focusedIndex / columns);
+  const rangeExtractor = useCallback(
+    (range: Range) => {
+      const rows = defaultRangeExtractor(range);
+      // A refresh can move the focused file beyond overscan. Keep its one row
+      // mounted so focus and arrow navigation survive without moving the viewport.
+      if (focusedRow >= 0 && focusedRow < range.count && !rows.includes(focusedRow)) {
+        rows.push(focusedRow);
+        rows.sort((a, b) => a - b);
+      }
+      return rows;
+    },
+    [focusedRow],
+  );
   const virtualizer = useVirtualizer({
     count: Math.ceil(files.length / columns),
+    getItemKey: rowKey,
+    rangeExtractor,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => (view === "grid" ? 108 : 24),
     overscan: 4,
   });
+  const viewport = useRef({ files, view, columns, query, sort, direction, top: 0 });
+  useLayoutEffect(() => {
+    const previous = viewport.current;
+    const element = scrollRef.current;
+    if (
+      element && previous.top > 0 && previous.files !== files &&
+      previous.view === view && previous.columns === columns &&
+      previous.query === query && previous.sort === sort && previous.direction === direction
+    ) {
+      // Keep the first surviving visible item at its previous screen offset
+      // when an external change inserts, removes, or reorders earlier rows.
+      const height = view === "grid" ? 108 : 24;
+      const inset = view === "grid" ? 12 : 4;
+      const firstRow = Math.max(0, Math.floor((previous.top - inset) / height));
+      const positions = new Map(files.map((file, index) => [file.path, index]));
+      let top = previous.top;
+      for (let index = firstRow * columns; index < previous.files.length; index++) {
+        const next = positions.get(previous.files[index].path);
+        if (next === undefined) continue;
+        top += (Math.floor(next / columns) - Math.floor(index / columns)) * height;
+        break;
+      }
+      element.scrollTop = Math.max(0, top);
+    }
+    viewport.current = {
+      files, view, columns, query, sort, direction, top: element?.scrollTop ?? 0,
+    };
+  }, [files, view, columns, query, sort, direction]);
   useEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
@@ -272,6 +435,7 @@ export function FileBrowser({
   }, [view, columns, virtualizer]);
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: 0 });
+    viewport.current.top = 0;
   }, [query]);
   useEffect(() => {
     if (!revealPath || !width || loading) return;
@@ -495,6 +659,7 @@ export function FileBrowser({
     <Context.Root>
       <Context.Trigger asChild>
         <section
+          ref={browserRef}
           className={`file-browser${showKind ? " show-kind" : ""}`}
           aria-label="Files"
           onContextMenu={(event) => {
@@ -584,6 +749,7 @@ export function FileBrowser({
           <div
             className="file-scroll"
             ref={scrollRef}
+            onScroll={(event) => { viewport.current.top = event.currentTarget.scrollTop; }}
             onPointerDown={(event) => {
               if (
                 event.button !== 0 ||

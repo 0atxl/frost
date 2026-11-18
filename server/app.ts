@@ -17,6 +17,7 @@ import { findFiles } from "./find.js";
 import { runArchive } from "./archives.js";
 import { OperationJobs } from "./progress.js";
 import { SpaceUsage } from "./space-usage.js";
+import { FolderWatches } from "./folder-watch.js";
 import type { Session } from "../shared/types.js";
 
 export interface AppOptions {
@@ -109,7 +110,9 @@ export async function createApp(options: AppOptions) {
   const desktopFiles = new DesktopFiles(files);
   const operationJobs = new OperationJobs();
   const spaceUsage = new SpaceUsage(files, lock);
+  const folderWatches = new FolderWatches(files, lock);
   let searchJobs = 0;
+  let listJobs = 0;
   const server = createServer(async (req, res) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
@@ -218,6 +221,10 @@ export async function createApp(options: AppOptions) {
           return;
         }
         const input = url.searchParams.get("path") || files.root;
+        if (req.method === "GET" && url.pathname === "/api/folder-watch") {
+          await folderWatches.stream(res, cookie, url.searchParams.get("id") || "", input);
+          return;
+        }
         if (req.method === "GET" && url.pathname === "/api/find") {
           if (searchJobs >= 3)
             throw new FileError(
@@ -261,12 +268,34 @@ export async function createApp(options: AppOptions) {
           return;
         }
         if (req.method === "GET" && url.pathname === "/api/list") {
-          const listing = await files.list(
-            input,
-            url.searchParams.get("hidden") === "1",
-          );
-          if (!lock.get(cookie)) throw new FileError("Frost is locked.", 401);
-          json(res, listing);
+          if (res.destroyed) return;
+          if (listJobs >= 3)
+            throw new FileError("Other folders are still loading. Try refreshing shortly.", 429);
+          const controller = new AbortController();
+          const stop = () => {
+            if (controller.signal.aborted) return;
+            controller.abort();
+            res.off("close", stop);
+            lock.streams.delete(stop);
+            res.destroy();
+          };
+          res.once("close", stop);
+          lock.streams.set(stop, cookie);
+          listJobs++;
+          try {
+            const listing = await files.list(
+              input,
+              url.searchParams.get("hidden") === "1",
+              controller.signal,
+            );
+            controller.signal.throwIfAborted();
+            if (!lock.get(cookie)) throw new FileError("Frost is locked.", 401);
+            if (!res.destroyed) json(res, listing);
+          } finally {
+            listJobs--;
+            lock.streams.delete(stop);
+            res.off("close", stop);
+          }
           return;
         }
         if (req.method === "GET" && url.pathname === "/api/text") {
@@ -534,6 +563,7 @@ export async function createApp(options: AppOptions) {
       res.on("close", () => stream.destroy());
       stream.pipe(res);
     } catch (error) {
+      if (res.destroyed) return;
       if (res.headersSent) {
         res.destroy();
         return;
@@ -557,7 +587,15 @@ export async function createApp(options: AppOptions) {
   lockTimer.unref();
   server.on("close", () => {
     clearInterval(lockTimer);
+    folderWatches.close();
     lock.lock();
   });
-  return { server, files };
+  return {
+    server,
+    files,
+    closeStreams: () => {
+      folderWatches.close();
+      lock.lock();
+    },
+  };
 }

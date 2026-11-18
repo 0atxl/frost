@@ -88,6 +88,7 @@ import { Operations } from "./lib/operations";
 import { OperationActivity, OperationDetails, OperationStatus } from "./components/operation-activity";
 import { SpaceUsagePane, UsageStatus } from "./components/space-usage";
 import { useSpaceUsage } from "./lib/use-space-usage";
+import { useFolderRefresh } from "./lib/use-folder-refresh";
 import type { UsageItem } from "../shared/space-usage";
 
 interface Pin {
@@ -150,6 +151,7 @@ export function App({
     [error, setError] = useState(""),
     [loading, setLoading] = useState(true),
     [revision, setRevision] = useState(0);
+  const [refreshError, setRefreshError] = useState("");
   const [query, setQuery] = useState(""),
     [selected, setSelected] = useState<Set<string>>(new Set()),
     [view, setView] = useState<"grid" | "list">(() =>
@@ -205,8 +207,7 @@ export function App({
     pathRef = useRef<HTMLInputElement>(null),
     searchRef = useRef<HTMLInputElement>(null),
     lastSelected = useRef<string | null>(null),
-    pendingSelection = useRef<{ path: string; name: string; reveal?: boolean } | null>(null),
-    loadSequence = useRef(0);
+    pendingSelection = useRef<{ path: string; name: string; reveal?: boolean } | null>(null);
   const currentPath = listing?.path || path;
   const toolbarPath = usage.view?.path ?? currentPath;
   const listHidden = hidden || revealedHiddenFolder === path || revealedHiddenFolder === currentPath;
@@ -275,62 +276,60 @@ export function App({
     pins,
     previewWidth,
   ]);
-  useEffect(() => {
-    if (!session || !path) return;
-    const sequence = ++loadSequence.current,
-      controller = new AbortController(),
-      reveal = pendingSelection.current;
-    setLoading(true);
-    setError("");
-    api
-      .list(path, listHidden, controller.signal)
-      .then((data) => {
-        if (sequence !== loadSequence.current) return;
-        setListing(data);
-        if (reveal && pendingSelection.current === reveal)
-          pendingSelection.current = null;
-        if (reveal && data.entries.some((entry) => entry.path === reveal.path)) {
-          setSelected(new Set([reveal.path]));
-          lastSelected.current = reveal.path;
-          if (reveal.reveal) setRevealPath(reveal.path);
-          setQuery((filter) =>
-            reveal.name.toLocaleLowerCase().includes(filter.toLocaleLowerCase())
-              ? filter
-              : "",
-          );
-        } else {
-          if (reveal?.reveal) toast.error("This item is no longer in the folder.");
-          setSelected(
-            (prev) =>
-              new Set(
-                [...prev].filter((p) =>
-                  data.entries.some((entry) => entry.path === p),
-                ),
-              ),
-          );
-        }
-        writeStorage("frost:last-path", data.path);
-        setPathInput(data.path);
-        document.title = `${data.path.split("/").pop() || "Files"} · Frost`;
-        window.history.replaceState(
-          { ...window.history.state, frostIndex: window.history.state?.frostIndex ?? navIndex },
-          "",
-          `?${new URLSearchParams({ path: data.path })}`,
+  const folderRefresh = useFolderRefresh({
+    path: session ? path : "",
+    hidden: listHidden,
+    enabled: !analyzing && !showTrash,
+    paused: !!busy || !!editDialog || editingPath || !!purgeItems || changeKey,
+    revision,
+    onStart: () => {
+      if (!listing) {
+        setLoading(true);
+        setError("");
+      }
+    },
+    onListing: (data, current) => {
+      const reveal = pendingSelection.current;
+      const paths = new Set(data.entries.map((entry) => entry.path));
+      setListing((previous) => current() ? data : previous);
+      setLoading(false);
+      setError("");
+      setRefreshError("");
+      if (reveal) pendingSelection.current = null;
+      if (reveal && paths.has(reveal.path)) {
+        setSelected((previous) => current() ? new Set([reveal.path]) : previous);
+        lastSelected.current = reveal.path;
+        if (reveal.reveal) setRevealPath(reveal.path);
+        setQuery((filter) =>
+          !current() || reveal.name.toLocaleLowerCase().includes(filter.toLocaleLowerCase())
+            ? filter
+            : "",
         );
-      })
-      .catch((e) => {
-        if (e.name !== "AbortError" && sequence === loadSequence.current) {
-          setError(e.message);
-          setListing(null);
-        }
-      })
-      .finally(() => {
-        if (sequence === loadSequence.current) setLoading(false);
-      });
-    return () => controller.abort();
-    // Navigation owns the browser history index; changing it alone should not refetch.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session, path, listHidden, revision]);
+      } else {
+        if (reveal?.reveal) toast.error("This item is no longer in the folder.");
+        setSelected((previous) => {
+          if (!current()) return previous;
+          const surviving = [...previous].filter((entry) => paths.has(entry));
+          return surviving.length === previous.size ? previous : new Set(surviving);
+        });
+        if (lastSelected.current && !paths.has(lastSelected.current))
+          lastSelected.current = null;
+      }
+      writeStorage("frost:last-path", data.path);
+      setPathInput(data.path);
+      document.title = `${data.path.split("/").pop() || "Files"} · Frost`;
+      window.history.replaceState(
+        { ...window.history.state, frostIndex: window.history.state?.frostIndex ?? navIndex },
+        "",
+        `?${new URLSearchParams({ path: data.path })}`,
+      );
+    },
+    onError: (message) => {
+      setLoading(false);
+      if (listing) setRefreshError(message);
+      else setError(message);
+    },
+  });
   useEffect(() => {
     const pop = (event: PopStateEvent) => {
       const next = new URLSearchParams(window.location.search).get("path");
@@ -350,6 +349,7 @@ export function App({
       setRevealPath(null);
       setPath(next);
       setListing(null);
+      setRefreshError("");
       setSelected(new Set());
       setQuery("");
     };
@@ -358,11 +358,11 @@ export function App({
   }, [usage.close, usage.open, currentPath, listing]);
   useEffect(() => {
     const focus = () => {
-      if (!busy && !editDialog && !analyzing) setRevision((r) => r + 1);
+      if (showTrash && !busy && !editDialog) setRevision((r) => r + 1);
     };
     window.addEventListener("focus", focus);
     return () => window.removeEventListener("focus", focus);
-  }, [busy, editDialog, analyzing]);
+  }, [busy, editDialog, showTrash]);
   const loadTrash = useCallback(async () => {
     setTrashLoading(true);
     setTrashError("");
@@ -461,6 +461,7 @@ export function App({
         `?${new URLSearchParams({ path: next })}`,
       );
       setListing(null);
+      setRefreshError("");
       setPath(next);
       setPathInput(next);
     },
@@ -1896,6 +1897,13 @@ export function App({
                   <LockKeyhole size={10} />
                   Read-only
                 </span>
+              )}
+              {!showTrash && !analyzing && (refreshError || folderRefresh.notice) && (
+                <Tip label={refreshError
+                  ? `${refreshError} The last listing is still shown. Use Refresh to try again.`
+                  : folderRefresh.notice}>
+                  <span className="refresh-warning" tabIndex={0}>Refresh unavailable</span>
+                </Tip>
               )}
             </span>
             <OperationStatus operations={operations} inspector={preview && !showTrash && !analyzing} />

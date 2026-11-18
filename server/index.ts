@@ -8,7 +8,7 @@ const port = Number(process.env.PORT || 4317);
 const root = await realpath(process.env.FROST_ROOT || "/");
 const cwd = process.cwd();
 const development = process.env.FROST_DEV === "1";
-const { server } = await createApp({
+const { server, closeStreams } = await createApp({
   root,
   dataDir: path.resolve(
     process.env.FROST_DATA_DIR || path.join(cwd, ".frost-data"),
@@ -28,6 +28,7 @@ server.listen(port, "127.0.0.1", () => {
   console.log(`Available files: ${root}`);
 });
 const close = () => {
+  closeStreams();
   server.close(() => process.exit(0));
   server.closeAllConnections();
 };

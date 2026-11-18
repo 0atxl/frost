@@ -148,21 +148,27 @@ async function mapLimit<T, R>(
   items: T[],
   limit: number,
   task: (item: T) => Promise<R>,
+  signal?: AbortSignal,
 ): Promise<R[]> {
   const results = new Array<R>(items.length);
   let next = 0;
-  await Promise.all(
+  const workers = await Promise.allSettled(
     Array.from({ length: Math.min(limit, items.length) }, async () => {
       while (next < items.length) {
+        signal?.throwIfAborted();
         const index = next++;
         results[index] = await task(items[index]);
       }
     }),
   );
+  // Retain the caller's work slot until every started filesystem call returns.
+  const failure = workers.find((worker) => worker.status === "rejected");
+  if (failure?.status === "rejected") throw failure.reason;
+  signal?.throwIfAborted();
   return results;
 }
 
-let mountCache: { at: number; mounts: { path: string; ro: boolean }[] } = {
+let mountCache: { at: number; mounts: { path: string; ro: boolean; fileSystem: string }[] } = {
   at: 0,
   mounts: [],
 };
@@ -181,6 +187,7 @@ export async function readMounts(fresh = false) {
               String.fromCharCode(parseInt(octal, 8)),
             ),
             ro: fields[5].split(",").includes("ro"),
+            fileSystem: fields[fields.indexOf("-") + 1] || "",
           };
         })
         .sort((a, b) => b.path.length - a.path.length),
@@ -333,19 +340,26 @@ export class FileSystem {
       result.then(resolve, reject).finally(() => signal.removeEventListener("abort", canceled));
     });
   }
-  async entry(input: string): Promise<FileEntry> {
+  async entry(input: string, signal?: AbortSignal): Promise<FileEntry> {
+    signal?.throwIfAborted();
     const absolute = this.expand(input);
     const lstat = await fs.lstat(absolute);
+    signal?.throwIfAborted();
     let stat = lstat,
       accessible = true;
     try {
       const resolved = await this.resolve(absolute);
+      signal?.throwIfAborted();
       stat = await fs.stat(resolved);
     } catch {
+      signal?.throwIfAborted();
       accessible = false;
     }
+    signal?.throwIfAborted();
     if (!stat.isFile() && !stat.isDirectory() && !lstat.isSymbolicLink())
       accessible = false;
+    const writable = accessible && (await this.writable(path.dirname(absolute)));
+    signal?.throwIfAborted();
     return {
       name: path.basename(absolute),
       path: absolute,
@@ -355,12 +369,15 @@ export class FileSystem {
       created: stat.birthtime.toISOString(),
       isSymlink: lstat.isSymbolicLink(),
       accessible,
-      writable: accessible && (await this.writable(path.dirname(absolute))),
+      writable,
     };
   }
-  async list(input: string, hidden = false): Promise<DirectoryListing> {
+  async list(input: string, hidden = false, signal?: AbortSignal): Promise<DirectoryListing> {
+    signal?.throwIfAborted();
     const dir = await this.resolve(input);
+    signal?.throwIfAborted();
     const children = await fs.readdir(dir, { withFileTypes: true });
+    signal?.throwIfAborted();
     const visible = children.filter(
       (child) => !within(this.dataDir, path.join(dir, child.name)),
     );
@@ -372,18 +389,22 @@ export class FileSystem {
       24,
       async (child) => {
         try {
-          return await this.entry(path.join(dir, child.name));
+          return await this.entry(path.join(dir, child.name), signal);
         } catch {
+          signal?.throwIfAborted();
           return null;
         }
       },
+      signal,
     );
+    const readOnly = !(await this.writable(dir));
+    signal?.throwIfAborted();
     return {
       path: dir,
       parent: dir === this.root ? null : path.dirname(dir),
       entries: entries.filter((e): e is FileEntry => e !== null),
       hiddenCount,
-      readOnly: !(await this.writable(dir)),
+      readOnly,
     };
   }
   async text(input: string): Promise<TextPreview> {

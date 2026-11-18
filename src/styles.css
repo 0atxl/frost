@@ -406,6 +406,7 @@
     min-height: 0;
     overflow: auto;
     overscroll-behavior: contain;
+    overflow-anchor: none;
   }
   .list-heading {
     display: grid;
@@ -1889,6 +1890,10 @@
     align-items: center;
     gap: 4px;
     color: var(--faint);
+  }
+  .refresh-warning {
+    text-decoration: underline dotted;
+    text-underline-offset: 2px;
   }
   .device-note {
     display: block;
