@@ -4,7 +4,12 @@ import { once } from "node:events";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { MAX_COLLECTION_LABEL_LENGTH, type CollectionAddResult, type CollectionDetail, type CollectionEvent, type CollectionMetadata } from "../shared/collections.js";
+import {
+  COLLECTION_FILTER_KINDS, MAX_COLLECTION_LABEL_LENGTH, type CollectionAddResult, type CollectionCatalog,
+  type CollectionDetail, type CollectionEvent, type CollectionFilterEvent, type CollectionFilterSettings,
+  type CollectionMatch, type CollectionMetadata, type SavedCollectionFilter,
+} from "../shared/collections.js";
+import type { SourceRequest, SourceReply } from "./collection-source.js";
 import { FileError, type FileSystem, errorMessage, isRemoteFileSystem, mapLimit, readMounts, within } from "./filesystem.js";
 
 const SOURCE_WORKERS_PER_VIEW = 3;
@@ -22,9 +27,10 @@ interface StoredCollection {
 }
 
 interface StoredCatalog {
-  version: 2;
+  version: 3;
   collections: StoredCollection[];
   labels: Record<string, string[]>;
+  filters: SavedCollectionFilter[];
 }
 
 function isStoredPath(source: unknown): source is string {
@@ -49,6 +55,23 @@ function isStoredLabels(value: unknown): value is StoredCatalog["labels"] {
       isStoredPath(source) && Array.isArray(names) && names.every(isLabelName));
 }
 
+function isFilterKind(value: unknown): value is CollectionFilterSettings["kind"] {
+  return value === undefined || (typeof value === "string" && Object.hasOwn(COLLECTION_FILTER_KINDS, value));
+}
+
+function isFilterDays(value: unknown): value is number | undefined {
+  return value === undefined || (typeof value === "number" && Number.isSafeInteger(value) && value >= 1);
+}
+
+function isStoredFilter(input: unknown): input is SavedCollectionFilter {
+  if (!input || typeof input !== "object") return false;
+  const filter = input as Partial<SavedCollectionFilter>;
+  return typeof filter.id === "string" && typeof filter.name === "string" &&
+    Array.isArray(filter.folders) && !!filter.folders.length && filter.folders.every(isStoredPath) &&
+    isFilterKind(filter.kind) && isFilterDays(filter.modifiedWithinDays) &&
+    (filter.label === undefined || isLabelName(filter.label));
+}
+
 function summarize({ id, name, paths }: StoredCollection) {
   return { id, name, count: paths.length };
 }
@@ -57,6 +80,12 @@ function find(collections: StoredCollection[], id: string) {
   const collection = collections.find((item) => item.id === id);
   if (!collection) throw new FileError("This collection no longer exists.", 404);
   return collection;
+}
+
+function findFilter(filters: SavedCollectionFilter[], id: string) {
+  const filter = filters.find((item) => item.id === id);
+  if (!filter) throw new FileError("This saved filter no longer exists.", 404);
+  return filter;
 }
 
 export class Collections {
@@ -73,15 +102,21 @@ export class Collections {
     try {
       raw = await fs.readFile(this.catalog, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 2, collections: [], labels: {} };
+      if ((error as NodeJS.ErrnoException).code === "ENOENT")
+        return { version: 3, collections: [], labels: {}, filters: [] };
       throw error;
     }
     try {
       const data = JSON.parse(raw);
       if (Array.isArray(data?.collections) && data.collections.every(isStoredCollection)) {
-        if (data.version === 1) return { version: 2, collections: data.collections, labels: {} };
-        if (data.version === 2 && isStoredLabels(data.labels))
-          return { version: 2, collections: data.collections, labels: data.labels };
+        const collections = data.collections;
+        if (data.version === 1) return { version: 3, collections, labels: {}, filters: [] };
+        if (isStoredLabels(data.labels)) {
+          const labels = data.labels;
+          if (data.version === 2) return { version: 3, collections, labels, filters: [] };
+          if (data.version === 3 && Array.isArray(data.filters) && data.filters.every(isStoredFilter))
+            return { version: 3, collections, labels, filters: data.filters };
+        }
       }
     } catch {
       // Preserve an unreadable catalog so it can be recovered.
@@ -123,6 +158,15 @@ export class Collections {
     return (await this.read()).collections.map(summarize);
   }
 
+  async listCatalog(): Promise<CollectionCatalog> {
+    const { collections, filters, labels } = await this.read();
+    return {
+      items: collections.map(summarize),
+      filters,
+      labels: [...new Set(Object.values(labels).flat())].sort((a, b) => a.localeCompare(b)),
+    };
+  }
+
   async detail(id: string): Promise<CollectionDetail> {
     const { collections, labels } = await this.read();
     const collection = find(collections, id);
@@ -158,19 +202,20 @@ export class Collections {
     });
     return {
       stop,
-      async lookup(source: string, signal: AbortSignal): Promise<CollectionMetadata> {
+      async request(message: SourceRequest, signal: AbortSignal): Promise<SourceReply | undefined> {
+        signal.throwIfAborted();
         const deadline = AbortSignal.timeout(SOURCE_TIMEOUT_MS);
         const reply = once(child, "message", {
           signal: AbortSignal.any([signal, stopped.signal, deadline]),
         });
-        child.send(source, (error) => { if (error) stop(); });
+        child.send(message, (error) => { if (error) stop(); });
         try {
-          const [metadata] = await reply;
-          return metadata;
+          const [result] = await reply;
+          return result;
         } catch (error) {
           if (signal.aborted || !deadline.aborted) throw error;
           stop();
-          return { status: "unchecked" };
+          return undefined;
         }
       },
     };
@@ -203,8 +248,9 @@ export class Collections {
             try {
               worker ??= this.startSourceWorker();
               if (worker) {
-                metadata = await worker.lookup(source, signal);
-                if (metadata.status === "unchecked") {
+                const reply = await worker.request({ type: "metadata", path: source }, signal);
+                if (reply?.type === "metadata") metadata = reply.metadata;
+                if (!reply) {
                   worker = undefined;
                   if (remoteMount !== undefined) stalledMounts.add(remoteMount);
                 }
@@ -223,6 +269,87 @@ export class Collections {
     const results = await Promise.allSettled(workers);
     const failure = results.find((result) => result.status === "rejected");
     if (failure?.status === "rejected") throw failure.reason;
+  }
+
+  async filterDetail(id: string) {
+    const { filters, labels } = await this.read();
+    return { filter: findFilter(filters, id), labels };
+  }
+
+  async loadFilter(
+    { filter, labels }: { filter: SavedCollectionFilter; labels: StoredCatalog["labels"] },
+    signal: AbortSignal,
+    send: (event: CollectionFilterEvent) => Promise<void>,
+  ) {
+    const now = Date.now();
+    const modifiedSince = filter.modifiedWithinDays === undefined ? undefined : now - filter.modifiedWithinDays * 86_400_000;
+    const label = filter.label?.toLowerCase();
+    const seen = new Set<string>();
+
+    await mapLimit(filter.folders, SOURCE_WORKERS_PER_VIEW, async (source) => {
+      let worker: ReturnType<Collections["startSourceWorker"]>;
+      try {
+        worker = this.startSourceWorker();
+        if (!worker) throw new FileError("Too many sources are busy. Refresh to retry.");
+        let request: SourceRequest = { type: "folder", path: source, kind: filter.kind, modifiedSince, now };
+        while (!signal.aborted) {
+          const reply = await worker.request(request, signal);
+          if (!reply) throw new FileError("This folder did not respond. Refresh to retry.");
+          if (reply.type === "error") throw new FileError(reply.message);
+          if (reply.type !== "page") throw new FileError("Frost could not scan this folder.");
+
+          const entries: CollectionMatch[] = [];
+          for (const file of reply.files) {
+            const fileLabels = labels[file.path] ?? [];
+            if (seen.has(file.path) || (label && !fileLabels.some((name) => name.toLowerCase() === label))) continue;
+            seen.add(file.path);
+            entries.push({ path: file.path, name: file.name, labels: fileLabels, status: "available", file });
+          }
+          if (entries.length && !signal.aborted) await send({ type: "matches", entries });
+          if (reply.done) return;
+          request = { type: "next" };
+        }
+      } catch (error) {
+        if (!signal.aborted) await send({ type: "folder-error", folder: { path: source, message: errorMessage(error) } });
+      } finally {
+        worker?.stop();
+      }
+    }, signal);
+  }
+
+  saveFilter(id: string | undefined, input: Record<string, unknown>, authorize: () => void) {
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    if (!name || name.length > 100 || /[\x00-\x1f\x7f]/.test(name))
+      throw new FileError("Enter a filter name of 1 to 100 characters.");
+    if (!Array.isArray(input.folders) || !input.folders.length ||
+        input.folders.some((source) => typeof source !== "string" || !source.trim()))
+      throw new FileError("Choose at least one folder.");
+    const folders = [...new Set(input.folders.map((source: string) => this.files.expand(source)))];
+    const { kind, modifiedWithinDays, label } = input;
+    if (!isFilterKind(kind)) throw new FileError("Choose a file kind.");
+    if (!isFilterDays(modifiedWithinDays)) throw new FileError("Enter a positive whole number of days.");
+    if (label !== undefined && !isLabelName(label)) throw new FileError("Choose an existing label.");
+
+    return this.change(authorize, ({ filters, labels }) => {
+      const previous = id === undefined ? undefined : findFilter(filters, id);
+      if (filters.some((item) => item.id !== id && item.name.toLowerCase() === name.toLowerCase()))
+        throw new FileError("A saved filter with that name already exists.", 409);
+      const labelKey = label?.toLowerCase();
+      if (labelKey && previous?.label?.toLowerCase() !== labelKey &&
+          !Object.values(labels).some((names) => names.some((value) => value.toLowerCase() === labelKey)))
+        throw new FileError("Choose an existing label.");
+      const filter = { id: id ?? randomUUID(), name, folders, kind, modifiedWithinDays, label };
+      if (previous) filters[filters.indexOf(previous)] = filter;
+      else filters.push(filter);
+      return filter;
+    });
+  }
+
+  deleteFilter(id: string, authorize: () => void) {
+    return this.change(authorize, ({ filters }) => {
+      filters.splice(filters.indexOf(findFilter(filters, id)), 1);
+      return { ok: true };
+    });
   }
 
   create(input: string, authorize: () => void) {

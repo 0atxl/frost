@@ -13,7 +13,10 @@ import type {
 } from "../../shared/types";
 import { OperationCanceled, type ConflictAnswer, type ControlAction, type OperationEvent, type OperationProgress } from "../../shared/progress";
 import type { UsageCursor, UsageEvent } from "../../shared/space-usage";
-import type { CollectionAddOutcome, CollectionAddResult, CollectionEvent, CollectionSummary } from "../../shared/collections";
+import type {
+  CollectionAddOutcome, CollectionAddResult, CollectionCatalog, CollectionEvent, CollectionFilterEvent,
+  CollectionFilterSettings, CollectionSummary, SavedCollectionFilter,
+} from "../../shared/collections";
 import type { FolderWatchEvent } from "../../shared/folder-watch";
 export type OnProgress = (progress: OperationProgress, measuredAt: number) => void;
 let token = "";
@@ -44,6 +47,28 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 }
 function post<T>(url: string, data: unknown) {
   return request<T>(url, { method: "POST", body: JSON.stringify(data) });
+}
+async function streamCollection<T>(query: Record<string, string>, signal: AbortSignal, update: (events: T[]) => void) {
+  const response = await responseFor(`/api/collections?${new URLSearchParams(query)}`, { signal });
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("Collection updates are unavailable.");
+  const decoder = new TextDecoder();
+  let pending = "";
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      pending += decoder.decode(value, { stream: true });
+      const lines = pending.split("\n");
+      pending = lines.pop()!;
+      if (lines.length) update(lines.map((line) => JSON.parse(line)));
+    }
+    if (pending) throw new Error("The collection connection closed before all updates arrived.");
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 async function operation<T>(url: string, data: Record<string, unknown>, onProgress?: OnProgress,
   signal?: AbortSignal, onCompleted?: (source: string) => void): Promise<T> {
@@ -201,29 +226,15 @@ export const api = {
       signal,
     }),
   listCollections: (signal?: AbortSignal) =>
-    request<CollectionSummary[]>("/api/collections", { signal }),
-  async collection(id: string, signal: AbortSignal, update: (events: CollectionEvent[]) => void) {
-    const response = await responseFor(`/api/collections?${new URLSearchParams({ id })}`, { signal });
-    const reader = response.body?.getReader();
-    if (!reader) throw new Error("Collection updates are unavailable.");
-    const decoder = new TextDecoder();
-    let pending = "";
-    try {
-      while (true) {
-        const { value, done } = await reader.read();
-        signal.throwIfAborted();
-        if (done) break;
-        pending += decoder.decode(value, { stream: true });
-        const lines = pending.split("\n");
-        pending = lines.pop()!;
-        if (lines.length) update(lines.map((line) => JSON.parse(line)));
-      }
-      if (pending) throw new Error("The collection connection closed before all updates arrived.");
-    } finally {
-      await reader.cancel().catch(() => {});
-      reader.releaseLock();
-    }
-  },
+    request<CollectionCatalog>("/api/collections?catalog=1", { signal }),
+  collection: (id: string, signal: AbortSignal, update: (events: CollectionEvent[]) => void) =>
+    streamCollection({ id }, signal, update),
+  collectionFilter: (id: string, signal: AbortSignal, update: (events: CollectionFilterEvent[]) => void) =>
+    streamCollection({ filter: id }, signal, update),
+  saveCollectionFilter: (settings: CollectionFilterSettings, id?: string) =>
+    post<SavedCollectionFilter>("/api/collections", { ...settings, action: id ? "edit-filter" : "create-filter", id }),
+  deleteCollectionFilter: (id: string) =>
+    post<{ ok: boolean }>("/api/collections", { action: "delete-filter", id }),
   createCollection: (name: string) =>
     post<CollectionSummary>("/api/collections", { action: "create", name }),
   deleteCollection: (id: string) =>

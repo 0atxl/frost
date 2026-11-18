@@ -1,10 +1,14 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { FolderOpen, FolderPlus, LoaderCircle, RefreshCw, ScanEye, Tag, Trash2, X } from "lucide-react";
-import { MAX_COLLECTION_LABEL_LENGTH, type CollectionAddOutcome, type CollectionReference, type CollectionSummary } from "../../shared/collections";
+import { FolderOpen, FolderPlus, ListFilter, LoaderCircle, Pencil, RefreshCw, ScanEye, Tag, Trash2, X } from "lucide-react";
+import {
+  MAX_COLLECTION_LABEL_LENGTH, type CollectionAddOutcome, type CollectionReference,
+  type CollectionSummary, type SavedCollectionFilter,
+} from "../../shared/collections";
 import type { FileEntry } from "../../shared/types";
 import { api } from "../lib/api";
 import type { Catalog, Details } from "../lib/use-collections";
 import { CachedThumbnail } from "./cached-thumbnail";
+import { CollectionFilterDialog, type FilterAction } from "./collection-filter-dialog";
 import { FileIcon } from "./file-icon";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
@@ -13,10 +17,14 @@ import { Tip } from "./ui/tooltip";
 
 export function CollectionsPane({
   catalog, current, details, select, refresh, create, deleteCollection, removed, preview, reveal,
-  references, labelFilter, labelOptions, setLabelFilter, labelsChanged,
+  references, labelFilter, labelOptions, setLabelFilter, labelsChanged, savedFilter, folderChoices, saved, deletedFilter,
 }: {
   catalog: Catalog;
   current?: CollectionSummary;
+  savedFilter?: SavedCollectionFilter;
+  folderChoices: { name: string; path: string }[];
+  saved: (filter: SavedCollectionFilter) => void;
+  deletedFilter: (id: string) => void;
   details?: Details;
   references?: CollectionReference[];
   labelFilter: string;
@@ -33,13 +41,18 @@ export function CollectionsPane({
 }) {
   const pane = useRef<HTMLElement>(null);
   const labelButton = useRef<HTMLButtonElement>(null);
+  const filterButton = useRef<HTMLButtonElement>(null);
+  const [filterAction, setFilterAction] = useState<FilterAction>();
   const [labelTarget, setLabelTarget] = useState<{ id: string; path: string }>();
   const [removing, setRemoving] = useState<string | null>(null);
   const labeledItem = labelTarget && labelTarget.id === current?.id
     ? details?.data?.references.find((item) => item.path === labelTarget.path)
     : undefined;
   const error = catalog.error || details?.error;
-  const loading = catalog.loading || (!!current && (!details || details.loading));
+  const selected = savedFilter ?? current;
+  const loadingDetails = !!selected && (!details || details.loading);
+  const loading = catalog.loading || loadingDetails;
+  const folderErrors = details?.folderErrors;
   useEffect(() => {
     pane.current?.focus({ preventScroll: true });
   }, []);
@@ -58,12 +71,26 @@ export function CollectionsPane({
     }
   }
 
+  function openFilterAction(button: HTMLButtonElement, action: FilterAction) {
+    filterButton.current = button;
+    setFilterAction(action);
+  }
+
   return (
     <section className="collections-view" aria-label="Collections" ref={pane} tabIndex={-1}>
       <div className="collections-toolbar">
-        {current && (
-          <select aria-label="Collection" value={current.id} onChange={(event) => select(event.target.value)}>
-            {catalog.items.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+        {selected && (
+          <select aria-label="Collection or saved filter" value={selected.id} onChange={(event) => select(event.target.value)}>
+            {!!catalog.items.length && (
+              <optgroup label="Collections">
+                {catalog.items.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+              </optgroup>
+            )}
+            {!!catalog.filters.length && (
+              <optgroup label="Saved filters">
+                {catalog.filters.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
+              </optgroup>
+            )}
           </select>
         )}
         {current && (
@@ -75,11 +102,28 @@ export function CollectionsPane({
         <Button size="sm" variant="outline" onClick={create}>
           <FolderPlus size={14} /> New collection
         </Button>
-        <Tip label="Refresh collections">
-          <Button size="icon" aria-label="Refresh collections" onClick={refresh} disabled={loading && !details?.data}>
+        <Button size="sm" variant="outline" onClick={(event) => openFilterAction(event.currentTarget, { type: "create" })}>
+          <ListFilter size={14} /> New saved filter
+        </Button>
+        <Tip label={savedFilter ? "Refresh filter" : "Refresh collections"}>
+          <Button size="icon" aria-label={savedFilter ? "Refresh filter" : "Refresh collections"} onClick={refresh} disabled={!savedFilter && loading && !details?.data}>
             <RefreshCw />
           </Button>
         </Tip>
+        {savedFilter && (
+          <>
+            <Tip label="Edit filter">
+              <Button size="icon" aria-label={`Edit filter ${savedFilter.name}`} onClick={(event) => openFilterAction(event.currentTarget, { type: "edit", filter: savedFilter })}>
+                <Pencil />
+              </Button>
+            </Tip>
+            <Tip label="Delete filter">
+              <Button size="icon" aria-label={`Delete filter ${savedFilter.name}`} onClick={(event) => openFilterAction(event.currentTarget, { type: "delete", filter: savedFilter })}>
+                <Trash2 />
+              </Button>
+            </Tip>
+          </>
+        )}
         {current && (
           <Tip label="Delete collection">
             <Button size="icon" aria-label={`Delete collection ${current.name}`} onClick={() => deleteCollection(current)}>
@@ -89,17 +133,34 @@ export function CollectionsPane({
         )}
       </div>
       {error && <p className="collections-error" role="alert">{error}</p>}
-      {loading && !details?.data && (
+      {savedFilter && (
+        <p className="collection-filter-scope">
+          Files directly inside {savedFilter.folders.length === 1 ? "the selected folder" : `${savedFilter.folders.length} selected folders`}.
+        </p>
+      )}
+      {!!folderErrors?.length && (
+        <div className="collection-filter-errors" role="status">
+          <p>Some folders could not be fully scanned.</p>
+          <ul>
+            {folderErrors.map(({ path, message }) => <li key={path}><strong>{path}</strong> · {message}</li>)}
+          </ul>
+        </div>
+      )}
+      {savedFilter && loadingDetails ? (
+        <div className="collection-filter-progress" role="status"><LoaderCircle className="spin" size={14} /> Scanning folders…</div>
+      ) : !savedFilter && loading && !details?.data && (
         <div className="collections-message" role="status"><LoaderCircle className="spin" size={14} /> Loading collections</div>
       )}
       {details?.data && labelFilter && !references?.length ? (
         <div className="collections-message" role="status">No files labeled “{labelFilter}”.</div>
       ) : !loading && !error && !references?.length && (
         <div className="collections-message">
-          {current ? "Select files in a folder and choose Add to collection." : "Create a collection to group files from different folders."}
+          {savedFilter ? (folderErrors?.length ? "No matches in the files scanned." : "No matching files.")
+            : current ? "Select files in a folder and choose Add to collection."
+              : "Create a collection or save a filter for files across folders."}
         </div>
       )}
-      {current && !!references?.length && (
+      {selected && !!references?.length && (
         <div className="file-scroll collection-items">
           <ul>
             {references.map((item) => {
@@ -139,19 +200,23 @@ export function CollectionsPane({
                         </Tip>
                       </>
                     )}
-                    <Tip label="Edit labels">
-                      <Button size="icon" aria-label={`Edit labels for ${item.name}`} onClick={(event) => {
-                        labelButton.current = event.currentTarget;
-                        setLabelTarget({ id: current.id, path: item.path });
-                      }}>
-                        <Tag />
-                      </Button>
-                    </Tip>
-                    <Tip label="Remove reference">
-                      <Button size="icon" aria-label={`Remove reference to ${item.name}`} disabled={!!removing} onClick={() => void remove(item)}>
-                        {removing === item.path ? <LoaderCircle className="spin" /> : <X />}
-                      </Button>
-                    </Tip>
+                    {current && (
+                      <>
+                        <Tip label="Edit labels">
+                          <Button size="icon" aria-label={`Edit labels for ${item.name}`} onClick={(event) => {
+                            labelButton.current = event.currentTarget;
+                            setLabelTarget({ id: current.id, path: item.path });
+                          }}>
+                            <Tag />
+                          </Button>
+                        </Tip>
+                        <Tip label="Remove reference">
+                          <Button size="icon" aria-label={`Remove reference to ${item.name}`} disabled={!!removing} onClick={() => void remove(item)}>
+                            {removing === item.path ? <LoaderCircle className="spin" /> : <X />}
+                          </Button>
+                        </Tip>
+                      </>
+                    )}
                   </div>
                 </li>
               );
@@ -168,6 +233,21 @@ export function CollectionsPane({
           restoreFocus={(event) => {
             event.preventDefault();
             const target = labelButton.current?.isConnected ? labelButton.current : pane.current;
+            target?.focus({ preventScroll: true });
+          }}
+        />
+      )}
+      {filterAction && (
+        <CollectionFilterDialog
+          action={filterAction}
+          folderChoices={folderChoices}
+          labels={catalog.labels}
+          saved={saved}
+          deleted={deletedFilter}
+          close={() => setFilterAction(undefined)}
+          restoreFocus={(event) => {
+            event.preventDefault();
+            const target = filterButton.current?.isConnected ? filterButton.current : pane.current;
             target?.focus({ preventScroll: true });
           }}
         />

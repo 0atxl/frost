@@ -1096,6 +1096,16 @@ export function App({
         ? "Rename item"
         : "Move to a folder";
   const collectionCount = collections.details?.data?.count ?? collections.current?.count;
+  let collectionStatus = "";
+  if (collections.savedFilter) {
+    const finished = collections.details && !collections.details.loading && !collections.details.error;
+    const matches = collectionCount ?? (finished ? 0 : undefined);
+    if (matches !== undefined) collectionStatus = `${matches} ${matches === 1 ? "match" : "matches"}`;
+  } else if (collectionCount !== undefined) {
+    collectionStatus = collections.labelFilter && collectionReferences
+      ? `${collectionReferences.length} of ${collectionCount} references`
+      : `${collectionCount} ${collectionCount === 1 ? "reference" : "references"}`;
+  }
 
   return (
     <TooltipProvider delayDuration={350}>
@@ -1797,6 +1807,14 @@ export function App({
               <CollectionsPane
                 catalog={collections.catalog}
                 current={collections.current}
+                savedFilter={collections.savedFilter}
+                folderChoices={[
+                  ...session.places,
+                  ...pins,
+                  ...(listing ? [{ name: "Current folder", path: listing.path }] : []),
+                ]}
+                saved={collections.saved}
+                deletedFilter={collections.deletedFilter}
                 details={collections.details}
                 references={collectionReferences}
                 labelFilter={collections.labelFilter}
@@ -2053,9 +2071,7 @@ export function App({
               ) : showTrash ? (
                 `${trash.length} items`
               ) : showCollections ? (
-                collectionCount === undefined ? "" : collections.labelFilter && collectionReferences
-                  ? `${collectionReferences.length} of ${collectionCount} references`
-                  : `${collectionCount} ${collectionCount === 1 ? "reference" : "references"}`
+                collectionStatus
               ) : selected.size ? (
                 `${selected.size} of ${visible.length.toLocaleString()} selected`
               ) : (

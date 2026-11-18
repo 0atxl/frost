@@ -21,7 +21,7 @@ import { SpaceUsage } from "./space-usage.js";
 import { FolderWatches } from "./folder-watch.js";
 import { deleteFiles } from "./deletion.js";
 import { Collections } from "./collections.js";
-import type { CollectionEvent } from "../shared/collections.js";
+import type { CollectionEvent, CollectionFilterEvent } from "../shared/collections.js";
 import type { DeletionTarget, Session } from "../shared/types.js";
 
 export interface AppOptions {
@@ -334,24 +334,30 @@ export async function createApp(options: AppOptions) {
         }
         if (req.method === "GET" && url.pathname === "/api/collections") {
           const id = url.searchParams.get("id");
-          if (id === null) {
-            const catalog = await collections.list();
+          const filterId = url.searchParams.get("filter");
+          if (id === null && filterId === null) {
+            const catalog = await (url.searchParams.get("catalog") === "1" ? collections.listCatalog() : collections.list());
             authorize();
             json(res, catalog);
             return;
           }
-          const detail = await collections.detail(id);
+          const filter = filterId === null ? undefined : await collections.filterDetail(filterId);
+          const detail = id !== null && !filter ? await collections.detail(id) : undefined;
           authorize();
           if (res.destroyed) return;
+          if (filter && collectionJobs >= 3)
+            throw new FileError("Other collections are still loading. Try refreshing shortly.", 429);
           res.writeHead(200, {
             "Content-Type": "application/x-ndjson; charset=utf-8",
             "Cache-Control": "no-store, no-transform",
             "X-Accel-Buffering": "no",
           });
-          res.write(JSON.stringify({ type: "detail", detail } satisfies CollectionEvent) + "\n");
-          if (collectionJobs >= 3 || !detail.references.length) {
-            res.end();
-            return;
+          if (detail) {
+            res.write(JSON.stringify({ type: "detail", detail } satisfies CollectionEvent) + "\n");
+            if (collectionJobs >= 3 || !detail.references.length) {
+              res.end();
+              return;
+            }
           }
           const controller = new AbortController();
           const stop = () => {
@@ -362,11 +368,13 @@ export async function createApp(options: AppOptions) {
           lock.streams.set(stop, cookie);
           collectionJobs++;
           try {
-            await collections.loadMetadata(detail, controller.signal, async (event) => {
+            const send = async (event: CollectionEvent | CollectionFilterEvent) => {
               authorize();
               if (!res.destroyed && !res.write(JSON.stringify(event) + "\n"))
                 await once(res, "drain", { signal: controller.signal });
-            });
+            };
+            if (filter) await collections.loadFilter(filter, controller.signal, send);
+            else if (detail) await collections.loadMetadata(detail, controller.signal, send);
             if (!res.destroyed) res.end();
           } finally {
             collectionJobs--;
@@ -486,6 +494,15 @@ export async function createApp(options: AppOptions) {
                 return;
               case "delete":
                 json(res, await collections.delete(string(data.id), authorize));
+                return;
+              case "create-filter":
+              case "edit-filter":
+                json(res, await collections.saveFilter(
+                  data.action === "edit-filter" ? string(data.id) : undefined, data, authorize,
+                ), data.action === "create-filter" ? 201 : 200);
+                return;
+              case "delete-filter":
+                json(res, await collections.deleteFilter(string(data.id), authorize));
                 return;
               case "add-label":
               case "remove-label":

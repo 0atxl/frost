@@ -1,41 +1,59 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { CollectionDetail, CollectionEvent, CollectionMetadata, CollectionSummary } from "../../shared/collections";
+import type {
+  CollectionCatalog, CollectionDetail, CollectionEvent, CollectionFilterEvent, CollectionFolderError,
+  CollectionMetadata, CollectionSummary, SavedCollectionFilter,
+} from "../../shared/collections";
 import { api } from "./api";
+import { readStorage, writeStorage } from "./utils";
 
-export interface Catalog {
-  items: CollectionSummary[];
+export interface Catalog extends CollectionCatalog {
   loading: boolean;
   error?: string;
 }
 
 export interface Details {
   id: string;
-  data?: CollectionDetail;
+  data?: Pick<CollectionDetail, "references" | "count">;
+  folderErrors?: CollectionFolderError[];
   loading: boolean;
   error?: string;
 }
 
+const COLLECTION_CHOICE_KEY = "frost:collections-choice";
+
 export function useCollections(enabled: boolean, showing: boolean, fileRevision: number) {
-  const [catalog, setCatalog] = useState<Catalog>({ items: [], loading: true });
+  const [catalog, setCatalog] = useState<Catalog>({ items: [], filters: [], labels: [], loading: true });
   const [details, setDetails] = useState<Details>();
-  const [choice, setChoice] = useState("");
+  const [choice, setChoice] = useState(() => readStorage(COLLECTION_CHOICE_KEY, ""));
   const [filter, setFilter] = useState<{ id: string; label: string }>();
+  const [catalogRevision, setCatalogRevision] = useState(0);
   const [revision, setRevision] = useState(0);
+  const catalogRequest = useRef<AbortController>(null);
   const detailsRequest = useRef<{ controller: AbortController; receivedDetail: boolean }>(null);
+  const refreshCatalog = useCallback(() => {
+    catalogRequest.current?.abort();
+    setCatalogRevision((value) => value + 1);
+  }, []);
   const refresh = useCallback(() => {
+    refreshCatalog();
     detailsRequest.current?.controller.abort();
     setRevision((value) => value + 1);
-  }, []);
-  const current = catalog.items.find((item) => item.id === choice) ?? catalog.items[0];
-  const id = current?.id;
+  }, [refreshCatalog]);
+  const chosenFilter = catalog.filters.find((item) => item.id === choice);
+  const current = chosenFilter ? undefined : catalog.items.find((item) => item.id === choice) ?? catalog.items[0];
+  const savedFilter = chosenFilter ?? (current ? undefined : catalog.filters[0]);
+  const isSavedFilter = !!savedFilter;
+  const id = current?.id ?? savedFilter?.id;
   const currentDetails = details?.id === id ? details : undefined;
   const references = currentDetails?.data?.references;
-  const labelFilter = filter?.id === id ? filter?.label ?? "" : "";
+  const labelFilter = !isSavedFilter && filter?.id === id ? filter?.label ?? "" : "";
+  const sourceRevision = isSavedFilter ? undefined : fileRevision;
   const labelOptions = useMemo(() => {
+    if (isSavedFilter) return [];
     const names = new Set(references?.flatMap((item) => item.labels));
     if (labelFilter) names.add(labelFilter);
     return [...names].sort((a, b) => a.localeCompare(b));
-  }, [references, labelFilter]);
+  }, [isSavedFilter, references, labelFilter]);
   const visibleReferences = useMemo(() => labelFilter
     ? references?.filter((item) => item.labels.includes(labelFilter))
     : references, [references, labelFilter]);
@@ -46,6 +64,7 @@ export function useCollections(enabled: boolean, showing: boolean, fileRevision:
       setFilter(undefined);
     }
     setChoice(next);
+    writeStorage(COLLECTION_CHOICE_KEY, next);
   }
 
   function setLabelFilter(label: string) {
@@ -55,26 +74,47 @@ export function useCollections(enabled: boolean, showing: boolean, fileRevision:
   useEffect(() => {
     if (!enabled) return;
     const controller = new AbortController();
-    setCatalog((state) => ({ items: state.items, loading: true }));
+    catalogRequest.current = controller;
+    setCatalog((state) => ({ ...state, error: undefined, loading: true }));
     void api.listCollections(controller.signal).then(
-      (items) => {
-        if (!controller.signal.aborted) setCatalog({ items, loading: false });
+      (catalog) => {
+        if (!controller.signal.aborted) setCatalog({ ...catalog, loading: false });
       },
       (error: Error) => {
         if (!controller.signal.aborted)
           setCatalog((state) => ({ ...state, loading: false, error: error.message }));
       },
     );
-    return () => controller.abort();
-  }, [enabled, revision]);
+    return () => {
+      controller.abort();
+      catalogRequest.current = null;
+    };
+  }, [enabled, catalogRevision]);
 
   useEffect(() => {
-    if (!showing || !id) return;
+    if (!enabled || !showing || !id) return;
     const collectionId = id;
     const controller = new AbortController();
     const request = { controller, receivedDetail: false };
     detailsRequest.current = request;
-    setDetails((state) => ({ id: collectionId, data: state?.id === collectionId ? state.data : undefined, loading: true }));
+    setDetails((state) => ({
+      id: collectionId,
+      data: !isSavedFilter && state?.id === collectionId ? state.data : undefined,
+      loading: true,
+    }));
+    function updateFilter(events: CollectionFilterEvent[]) {
+      const entries = events.flatMap((event) => event.type === "matches" ? event.entries : []);
+      const folderErrors = events.flatMap((event) => event.type === "folder-error" ? [event.folder] : []);
+      setDetails((state) => {
+        if (controller.signal.aborted || state?.id !== collectionId) return state;
+        const references = entries.length ? [...(state.data?.references ?? []), ...entries] : state.data?.references ?? [];
+        return {
+          ...state,
+          data: { count: references.length, references },
+          folderErrors: folderErrors.length ? [...(state.folderErrors ?? []), ...folderErrors] : state.folderErrors,
+        };
+      });
+    }
     function update(events: CollectionEvent[]) {
       const metadata = new Map<string, CollectionMetadata>();
       let detail: CollectionDetail | undefined;
@@ -107,18 +147,22 @@ export function useCollections(enabled: boolean, showing: boolean, fileRevision:
     function finish(error?: string) {
       setDetails((state) => {
         if (controller.signal.aborted || state?.id !== collectionId) return state;
+        if (isSavedFilter) return { ...state, loading: false, error };
         const data = state.data;
         const references = data?.references.map((item) =>
           item.status === "pending" ? { ...item, status: "unchecked" as const } : item);
         return { id: collectionId, loading: false, error, data: data && references ? { ...data, references } : data };
       });
     }
-    void api.collection(collectionId, controller.signal, update).then(() => finish(), (error: Error) => finish(error.message));
+    const stream = isSavedFilter
+      ? api.collectionFilter(collectionId, controller.signal, updateFilter)
+      : api.collection(collectionId, controller.signal, update);
+    void stream.then(() => finish(), (error: Error) => finish(error.message));
     return () => {
       controller.abort();
       detailsRequest.current = null;
     };
-  }, [showing, id, revision, fileRevision]);
+  }, [enabled, showing, id, isSavedFilter, revision, sourceRevision]);
 
   useEffect(() => {
     if (!showing) return;
@@ -134,6 +178,24 @@ export function useCollections(enabled: boolean, showing: boolean, fileRevision:
 
   function deleted(id: string) {
     setCatalog((state) => ({ ...state, items: state.items.filter((item) => item.id !== id) }));
+    if (choice === id) select("");
+    refresh();
+  }
+
+  function saved(savedFilter: SavedCollectionFilter) {
+    setCatalog((state) => ({
+      ...state,
+      filters: state.filters.some((item) => item.id === savedFilter.id)
+        ? state.filters.map((item) => item.id === savedFilter.id ? savedFilter : item)
+        : [...state.filters, savedFilter],
+    }));
+    select(savedFilter.id);
+    refresh();
+  }
+
+  function deletedFilter(id: string) {
+    setCatalog((state) => ({ ...state, filters: state.filters.filter((item) => item.id !== id) }));
+    if (choice === id) select("");
     refresh();
   }
 
@@ -149,6 +211,7 @@ export function useCollections(enabled: boolean, showing: boolean, fileRevision:
   function labelsChanged(source: string, labels: string[]) {
     // A pending catalog snapshot may predate the write. Metadata updates carry no labels.
     if (detailsRequest.current && !detailsRequest.current.receivedDetail) refresh();
+    else refreshCatalog();
     setDetails((state) => {
       if (!state?.data) return state;
       const references = state.data.references.map((item) => item.path === source ? { ...item, labels } : item);
@@ -157,7 +220,7 @@ export function useCollections(enabled: boolean, showing: boolean, fileRevision:
   }
 
   return {
-    catalog, current, details: currentDetails, select, refresh, created, deleted, removed,
+    catalog, current, savedFilter, details: currentDetails, select, refresh, created, deleted, removed, saved, deletedFilter,
     labelFilter, labelOptions, setLabelFilter, visibleReferences, labelsChanged,
   };
 }
