@@ -1,4 +1,5 @@
 import type {
+  DeletionTarget,
   DirectoryListing,
   FileEntry,
   OperationResult,
@@ -210,7 +211,45 @@ export const api = {
     signal?: AbortSignal, onCompleted?: (source: string) => void) =>
     operation<OperationResult>("/api/transfer", { paths, destination, mode, conflicts: !!onProgress },
       onProgress, signal, onCompleted),
-  trash: (paths: string[]) => post<OperationResult>("/api/trash", { paths }),
+  async deleteSelection(targets: DeletionTarget[], permanent: boolean) {
+    const route = permanent ? "/api/delete" : "/api/trash";
+    const trashIds: string[] = [];
+    const result: OperationResult = { completed: [], errors: [], trashIds };
+    const encoder = new TextEncoder();
+    let batch: DeletionTarget[] = [];
+    let bytes = 0;
+    async function submit() {
+      try {
+        const response = await post<OperationResult>(route, { targets: batch });
+        result.completed.push(...response.completed);
+        result.errors.push(...response.errors);
+        trashIds.push(...(response.trashIds ?? []));
+      } catch (error) {
+        result.errors.push(...batch.map(({ path }) => ({
+          path,
+          message: `Frost could not confirm the outcome. ${(error as Error).message}`,
+        })));
+        return false;
+      }
+      batch = [];
+      bytes = 0;
+      return true;
+    }
+    for (const [index, target] of targets.entries()) {
+      const size = encoder.encode(JSON.stringify(target)).length + 1;
+      if (batch.length && (batch.length === 500 || bytes + size > 60 * 1024)) {
+        if (!(await submit())) {
+          for (const { path } of targets.slice(index))
+            result.errors.push({ path, message: "No request was sent for this item." });
+          return result;
+        }
+      }
+      batch.push(target);
+      bytes += size;
+    }
+    if (batch.length) await submit();
+    return result;
+  },
   listTrash: () => request<TrashEntry[]>("/api/trash"),
   restore: (id: string) => post<FileEntry>("/api/restore", { id }),
   deleteTrash: (ids: string[]) =>

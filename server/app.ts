@@ -18,7 +18,8 @@ import { runArchive } from "./archives.js";
 import { OperationJobs } from "./progress.js";
 import { SpaceUsage } from "./space-usage.js";
 import { FolderWatches } from "./folder-watch.js";
-import type { Session } from "../shared/types.js";
+import { deleteFiles } from "./deletion.js";
+import type { DeletionTarget, Session } from "../shared/types.js";
 
 export interface AppOptions {
   root: string;
@@ -68,6 +69,20 @@ function paths(value: unknown): string[] {
   )
     throw new FileError("Select between 1 and 500 items.");
   return [...new Set(value)] as string[];
+}
+function deletionTargets(value: unknown): DeletionTarget[] {
+  if (!Array.isArray(value) || !value.length || value.length > 500)
+    throw new FileError("Select between 1 and 500 items.");
+  const seen = new Set<string>();
+  return value.map((target) => {
+    const file = target?.path;
+    const identity = target?.identity;
+    if (typeof file !== "string" || typeof identity !== "string" ||
+        !/^\d+:\d+:-?\d+$/.test(identity) || seen.has(file))
+      throw new FileError("Invalid deletion selection.");
+    seen.add(file);
+    return { path: file, identity };
+  });
 }
 function equal(a: string, b: string) {
   const x = Buffer.from(a),
@@ -169,6 +184,10 @@ export async function createApp(options: AppOptions) {
         return;
       }
       const access = lock.get(cookie);
+      const authorize = () => {
+        if (!access || lock.get(cookie) !== access)
+          throw new FileError("Frost is locked. Enter your access key.", 401);
+      };
       if (url.pathname.startsWith("/api/")) {
         if (!access)
           throw new FileError("Frost is locked. Enter your access key.", 401);
@@ -526,7 +545,12 @@ export async function createApp(options: AppOptions) {
             return;
           }
           if (url.pathname === "/api/trash") {
-            json(res, await desktopFiles.trash(paths(data.paths)));
+            const targets = data.targets === undefined ? paths(data.paths) : deletionTargets(data.targets);
+            json(res, await desktopFiles.trash(targets, authorize));
+            return;
+          }
+          if (url.pathname === "/api/delete") {
+            json(res, await deleteFiles(files, deletionTargets(data.targets), authorize));
             return;
           }
           if (url.pathname === "/api/restore") {

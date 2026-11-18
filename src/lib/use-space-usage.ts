@@ -14,6 +14,7 @@ export interface UsageView {
 interface Session {
   id: string;
   root: string;
+  path: string;
   lifetime: AbortController;
   request?: AbortController;
   cached: Map<string, UsageFolder>;
@@ -39,7 +40,10 @@ export function useSpaceUsage() {
   }, [release]);
 
   const read = useCallback(
-    (s: Session, path: string, start: boolean, cursor?: UsageCursor) => {
+    function read(
+      s: Session, path: string, start: boolean, cursor?: UsageCursor, returnTo?: string,
+    ) {
+      s.path = returnTo ?? path;
       s.request?.abort();
       const controller = start ? s.lifetime : new AbortController();
       s.request = start ? undefined : controller;
@@ -66,6 +70,10 @@ export function useSpaceUsage() {
               if (s.cached.size >= 4)
                 s.cached.delete(s.cached.keys().next().value!);
               s.cached.set(path, event.folder);
+            }
+            if (returnTo && returnTo !== path) {
+              read(s, returnTo, false);
+              return;
             }
             setView((v) =>
               current() && v && v.path === path
@@ -108,25 +116,33 @@ export function useSpaceUsage() {
   );
 
   const open = useCallback(
-    (root: string) => {
+    (root: string, returnTo?: string) => {
       release();
       const s: Session = {
         id: crypto.randomUUID(),
         root,
+        path: root,
         lifetime: new AbortController(),
         cached: new Map(),
         ready: false,
         revision: 0,
       };
       session.current = s;
-      read(s, root, true);
+      read(s, root, true, undefined, returnTo);
     },
     [release, read],
   );
+  const rescan = useCallback((affected: string[]) => {
+    const s = session.current;
+    if (s && affected.some((path) =>
+      path === s.root || path.startsWith(s.root === "/" ? "/" : s.root + "/") ||
+      s.root.startsWith(path + "/")))
+      open(s.root, s.path);
+  }, [open]);
   function show(path: string, cursor?: UsageCursor) {
     // The lifetime stream stays open after its final result. Neither a partial
     // page nor a breadcrumb click may start a second walk before that result.
     if (session.current?.ready) read(session.current, path, false, cursor);
   }
-  return { view, open, show, close };
+  return { view, open, show, close, rescan };
 }

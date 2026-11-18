@@ -1,4 +1,5 @@
 import * as fs from "node:fs/promises";
+import type { BigIntStats } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
@@ -37,6 +38,11 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error
     ? error.message
     : "The operation could not be completed.";
+}
+export function deletionIdentity(stat: BigIntStats) {
+  if (!stat.ino || !stat.nlink ||
+      (!stat.isFile() && !stat.isDirectory() && !stat.isSymbolicLink())) return;
+  return `${stat.dev}:${stat.ino}:${stat.birthtimeNs || stat.ctimeNs}`;
 }
 const codeExtensions = new Set([
   "js",
@@ -350,14 +356,14 @@ export class FileSystem {
   async entry(input: string, signal?: AbortSignal): Promise<FileEntry> {
     signal?.throwIfAborted();
     const absolute = this.expand(input);
-    const lstat = await fs.lstat(absolute);
+    const lstat = await fs.lstat(absolute, { bigint: true });
     signal?.throwIfAborted();
     let stat = lstat,
       accessible = true, dangling = false;
     try {
       const resolved = await this.resolve(absolute);
       signal?.throwIfAborted();
-      stat = await fs.stat(resolved);
+      stat = await fs.stat(resolved, { bigint: true });
     } catch (error) {
       signal?.throwIfAborted();
       accessible = false;
@@ -372,10 +378,11 @@ export class FileSystem {
       name: path.basename(absolute),
       path: absolute,
       ...classify(path.basename(absolute), stat.isDirectory()),
-      size: stat.isDirectory() ? 0 : stat.size,
+      size: stat.isDirectory() ? 0 : Number(stat.size),
       modified: stat.mtime.toISOString(),
       created: stat.birthtime.toISOString(),
       isSymlink: lstat.isSymbolicLink(),
+      deletionIdentity: deletionIdentity(lstat),
       accessible,
       writable: accessible && parentWritable,
       ...(dangling && parentWritable ? { movableLink: true } : {}),

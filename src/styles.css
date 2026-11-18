@@ -1274,6 +1274,24 @@
     gap: 6px;
     margin-top: 20px;
   }
+  .deletion-errors {
+    display: grid;
+    gap: 10px;
+    max-height: 35vh;
+    overflow: auto;
+    padding: 8px;
+    font-size: 12px;
+    overflow-wrap: anywhere;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+  .deletion-errors li {
+    display: grid;
+    gap: 2px;
+  }
+  .deletion-errors li > span {
+    color: var(--muted);
+  }
   .transfer-conflict {
     overflow-wrap: anywhere;
   }
@@ -2572,7 +2590,24 @@
   }
   .usage-selection {
     justify-content: flex-end;
+    flex-wrap: wrap;
     border-top: 1px solid var(--line);
+  }
+  .usage-results {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    flex-direction: column;
+  }
+  .usage-selected-name {
+    min-width: 0;
+    max-width: 100%;
+    margin-right: auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--muted);
+    font-size: 12px;
   }
   .usage-message {
     flex: 1;

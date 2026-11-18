@@ -1,7 +1,9 @@
 import { execFile } from "node:child_process";
+import { lstat } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
-import type { Device, OperationResult, TrashEntry } from "../shared/types.js";
-import { FileSystem, FileError } from "./filesystem.js";
+import type { DeletionTarget, Device, OperationResult, TrashEntry } from "../shared/types.js";
+import { FileSystem, FileError, deletionIdentity, errorMessage } from "./filesystem.js";
+import { withDeletionTarget } from "./deletion.js";
 
 export function desktop<T>(
   command: string,
@@ -67,23 +69,39 @@ export class DesktopFiles {
       ...legacy.map((item) => ({ ...item, source: "legacy" as const })),
     ].sort((a, b) => b.trashedAt.localeCompare(a.trashedAt));
   }
-  async trash(paths: string[]): Promise<OperationResult> {
+  async trash(targets: (string | DeletionTarget)[], authorize = () => {}): Promise<OperationResult> {
     return this.files.exclusive(async () => {
+      authorize();
       const result: OperationResult = {
         completed: [],
         errors: [],
         trashIds: [],
       };
-      for (const input of paths) {
+      for (const target of targets) {
+        const input = typeof target === "string" ? target : target.path;
         try {
-          const source = await this.files.mutationPath(input);
-          const id = await desktop<string | null>("trash", { path: source });
+          authorize();
+          let selection = target;
+          if (typeof selection === "string") {
+            const source = await this.files.mutationPath(input);
+            const identity = deletionIdentity(await lstat(source, { bigint: true }));
+            if (!identity) throw new FileError("This item cannot be moved to Trash.");
+            selection = { path: source, identity };
+          }
+          const id = await withDeletionTarget(this.files, selection, (parent, entry) => {
+            authorize();
+            return desktop<string | null>("trash", {
+              path: entry.location,
+              parent: [String(parent.stat.dev), String(parent.stat.ino)],
+              entry: [String(entry.stat.dev), String(entry.stat.ino), String(entry.stat.ctimeNs)],
+            });
+          });
           result.completed.push(input);
           if (id) result.trashIds!.push(id);
         } catch (error) {
           result.errors.push({
             path: input,
-            message: (error as Error).message,
+            message: errorMessage(error),
           });
         }
       }

@@ -6,6 +6,7 @@ import {
   FileError,
   FileSystem,
   classify,
+  deletionIdentity,
   errorMessage,
   readMounts,
 } from "./filesystem.js";
@@ -255,7 +256,7 @@ export class SpaceUsageScan {
           name: string,
           directory: boolean,
           size: number,
-          flags?: Pick<UsageItem, "excluded" | "isSymlink">,
+          flags?: Pick<UsageItem, "excluded" | "isSymlink" | "deletionIdentity">,
         ) => {
           if (detail && detail.length >= MAX_DETAIL_PER_FOLDER) detail = null;
           if (!collect && !detail) return;
@@ -347,7 +348,10 @@ export class SpaceUsageScan {
                 child.name,
                 stat.isDirectory(),
                 size,
-                stat.isSymbolicLink() ? { isSymlink: true } : undefined,
+                {
+                  ...(stat.isSymbolicLink() ? { isSymlink: true } : {}),
+                  deletionIdentity: deletionIdentity(stat),
+                },
               );
             } catch {
               signal.throwIfAborted();

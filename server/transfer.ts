@@ -1,14 +1,12 @@
 import * as fs from "node:fs/promises";
 import { constants, type BigIntStats } from "node:fs";
 import { createHash } from "node:crypto";
-import { spawn } from "node:child_process";
-import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { FileError, type FileSystem, errorMessage, readMounts, within } from "./filesystem.js";
 import type { OperationControl } from "./operation-control.js";
 import { OperationCanceled, type ConflictChoice, type OperationProgress, type ProgressListener } from "../shared/progress.js";
 import type { OperationResult } from "../shared/types.js";
+import { NameConflict, startRenames } from "./rename.js";
 
 // Linux O_PATH pins even a symlink or special file without opening its target.
 const pathFlags = 0o10000000 | constants.O_NOFOLLOW;
@@ -88,35 +86,6 @@ interface Snapshot {
   children?: Map<string, Snapshot>;
   link?: Buffer;
   hash?: Buffer;
-}
-
-class NameConflict extends Error {}
-
-// Node does not expose renameat2(RENAME_NOREPLACE). Keep one Python process
-// per batch and pin the same parent directories on both sides of each request.
-function startRenames() {
-  const worker = spawn("/usr/bin/python3", ["-IS", fileURLToPath(new URL("./rename.py", import.meta.url))], { stdio: ["pipe", "pipe", "ignore"] });
-  const lines = createInterface({ input: worker.stdout });
-  const replies = lines[Symbol.asyncIterator]();
-  let failure: Error | undefined;
-  worker.on("error", (error) => { failure = error; lines.close(); });
-  worker.stdin.on("error", (error) => { failure = error; lines.close(); });
-  const folder = (dir: Pinned) => [dir.location, String(dir.stat.dev), String(dir.stat.ino), dir.mount];
-  return {
-    close: () => worker.stdin.end(),
-    async move(source: Entry, dest: Entry, node: Pinned) {
-      if (failure) throw failure;
-      const request = [folder(source.parent), folder(dest.parent), source.name, dest.name,
-        String(node.stat.dev), String(node.stat.ino), String(node.stat.ctimeNs)];
-      worker.stdin.write(JSON.stringify(request) + "\n");
-      const reply = await replies.next();
-      if (reply.done) throw new FileError("The rename helper stopped. Check both paths before retrying.");
-      if (reply.value === "EEXIST" || reply.value === "ENOTEMPTY") throw new NameConflict();
-      if (reply.value === "EXDEV") return false;
-      if (reply.value !== "OK") throw new FileError(`Could not rename ${node.location} to ${location(dest)} (${reply.value}).`);
-      return true;
-    },
-  };
 }
 
 function numbered(name: string, directory: boolean, index: number) {

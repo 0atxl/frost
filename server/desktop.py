@@ -1,6 +1,7 @@
 """JSON bridge to the current Linux desktop. Never accepts a shell command."""
 import json
 import os
+import re
 import sys
 import gi
 
@@ -34,6 +35,21 @@ def trash_file(item_id):
     if parent is None or not parent.equal(TRASH):
         raise ValueError("Invalid trash item.")
     return file
+
+def check_trash_target(data):
+    source = os.fsencode(data["path"])
+    with open("/proc/self/mountinfo", "rb") as mounts:
+        for line in mounts:
+            mount = re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match[1], 8)]), line.split()[4])
+            if mount == source or mount.startswith(source + b"/"):
+                raise ValueError("The selection includes a mount point. Select items inside it separately.")
+    parent = os.path.dirname(data["path"])
+    directory = os.lstat(parent)
+    entry = os.lstat(data["path"])
+    if (os.path.realpath(parent) != parent
+            or [str(directory.st_dev), str(directory.st_ino)] != data["parent"]
+            or [str(entry.st_dev), str(entry.st_ino), str(entry.st_ctime_ns)] != data["entry"]):
+        raise ValueError("The selected item changed. Refresh or rescan before trying again.")
 
 def devices():
     monitor = Gio.VolumeMonitor.get()
@@ -76,6 +92,7 @@ def run(data):
         return trash_items()
     if command == "trash":
         before = {item["id"] for item in trash_items()}
+        check_trash_target(data)
         file = Gio.File.new_for_path(data["path"])
         file.trash(None)
         try:

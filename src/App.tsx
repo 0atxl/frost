@@ -47,6 +47,7 @@ import { Toaster } from "sonner";
 import { toast } from "./components/ui/notifications";
 import topbar from "topbar";
 import type {
+  DeletionTarget,
   DirectoryListing,
   Device,
   FileEntry,
@@ -96,9 +97,14 @@ interface Pin {
   path: string;
 }
 interface EditDialog {
-  type: "folder" | "rename" | "move" | "trash";
+  type: "folder" | "rename" | "move";
   files: FileEntry[];
   value: string;
+}
+interface DeletionDialog {
+  permanent: boolean;
+  items: { path: string; name: string; deletionIdentity?: string }[];
+  errors?: OperationResult["errors"];
 }
 interface ClipboardState {
   id: string;
@@ -146,6 +152,12 @@ export function App({
   const [deviceError, setDeviceError] = useState(false);
   const [purgeItems, setPurgeItems] = useState<TrashEntry[] | null>(null);
   const [purgeError, setPurgeError] = useState("");
+  const [deletion, setDeletion] = useState<DeletionDialog | null>(null);
+  const deletionOrigin = useRef<HTMLElement | null>(null);
+  const cancelDeletion = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    if (deletion?.errors) cancelDeletion.current?.focus({ preventScroll: true });
+  }, [deletion?.errors]);
   const changes = useRef<BroadcastChannel | null>(null);
   const [session, setSession] = useState<Session | null>(null),
     [bootError, setBootError] = useState("");
@@ -283,7 +295,7 @@ export function App({
     path: session ? path : "",
     hidden: listHidden,
     enabled: !analyzing && !showTrash,
-    paused: !!busy || !!editDialog || editingPath || !!purgeItems || changeKey,
+    paused: !!busy || !!editDialog || !!deletion || editingPath || !!purgeItems || changeKey,
     revision,
     onStart: () => {
       if (!listing) {
@@ -646,7 +658,7 @@ export function App({
     }
     if (action === "rename") beginEdit("rename", files);
     if (action === "move") beginEdit("move", files);
-    if (action === "trash") beginEdit("trash", files);
+    if (action === "trash") beginDeletion(files, false);
     if (action === "copy" || action === "cut") {
       setClipboard({ id: crypto.randomUUID(), mode: action === "cut" ? "move" : "copy", files });
       toast(
@@ -714,20 +726,19 @@ export function App({
   }
   async function restoreItems(ids: string[]) {
     setBusy("Restoring files");
-    let restored = 0;
+    const restored: string[] = [];
     const errors: string[] = [];
     try {
       for (const id of ids) {
         try {
-          await api.restore(id);
-          restored++;
+          restored.push((await api.restore(id)).path);
         } catch (e) {
           errors.push((e as Error).message);
         }
       }
-      if (restored)
+      if (restored.length)
         toast.success(
-          `${restored} ${restored === 1 ? "item" : "items"} restored`,
+          `${restored.length} ${restored.length === 1 ? "item" : "items"} restored`,
         );
       if (errors.length)
         toast.error("Some items could not be restored", {
@@ -735,35 +746,60 @@ export function App({
           duration: 9000,
         });
       refresh();
+      usage.rescan(restored);
     } finally {
       setBusy("");
     }
   }
-  function report(result: OperationResult, verb: string) {
-    if (result.completed.length)
-      toast.success(
-        `${result.completed.length} ${result.completed.length === 1 ? "item" : "items"} ${verb}`,
-        {
-          action: result.trashIds?.length
-            ? {
-                label: "Undo",
-                onClick: () => void restoreItems(result.trashIds!),
-              }
-            : undefined,
-          duration: result.trashIds?.length ? 12000 : 4000,
-        },
-      );
-    if (result.errors.length)
-      toast.error(
-        `${result.errors.length} ${result.errors.length === 1 ? "item was" : "items were"} skipped`,
-        {
-          description: result.errors
-            .slice(0, 3)
-            .map((item) => `${item.path.split("/").pop()}: ${item.message}`)
-            .join("\n"),
-          duration: 10000,
-        },
-      );
+  function beginDeletion(items: DeletionDialog["items"], permanent: boolean) {
+    if (busy || deletion || !items.length) return;
+    const focused = document.activeElement;
+    deletionOrigin.current = focused instanceof HTMLElement ? focused : null;
+    setDeletion({ items, permanent });
+  }
+  function deleteUsageItem(item: UsageItem, permanent: boolean) {
+    const view = usage.view;
+    if (!view?.folder || view.scanning || item.excluded || !item.deletionIdentity) return;
+    beginDeletion([{
+      path: (view.path === "/" ? "" : view.path) + "/" + item.name,
+      name: item.name,
+      deletionIdentity: item.deletionIdentity,
+    }], permanent);
+  }
+  async function confirmDeletion() {
+    if (!deletion || deletion.errors || busy) return;
+    const dialog = deletion;
+    const targets: DeletionTarget[] = [];
+    const errors: OperationResult["errors"] = [];
+    for (const item of dialog.items) {
+      if (item.deletionIdentity)
+        targets.push({ path: item.path, identity: item.deletionIdentity });
+      else
+        errors.push({ path: item.path, message: "This item cannot be deleted from Frost." });
+    }
+    setBusy(dialog.permanent ? "Deleting permanently" : "Moving to Trash");
+    try {
+      const result = await api.deleteSelection(targets, dialog.permanent);
+      const ids = result.trashIds;
+      const count = result.completed.length;
+      if (count) {
+        const verb = dialog.permanent ? "permanently deleted" : "moved to Trash";
+        toast.success(`${count} ${count === 1 ? "item" : "items"} ${verb}`, {
+          action: ids?.length ? { label: "Undo", onClick: () => void restoreItems(ids) } : undefined,
+          duration: ids?.length ? 12000 : 4000,
+        });
+      }
+      errors.push(...result.errors);
+      setDeletion(errors.length ? { ...dialog, errors } : null);
+    } catch (error) {
+      for (const { path } of targets)
+        errors.push({ path, message: (error as Error).message });
+      setDeletion({ ...dialog, errors });
+    } finally {
+      setBusy("");
+      refresh();
+      usage.rescan(targets.map(({ path }) => path));
+    }
   }
   async function transfer(files: FileEntry[], destination: string, mode: "copy" | "move") {
     if (transferRequest.current) return;
@@ -819,7 +855,7 @@ export function App({
       await transfer(dialog.files, dialog.value.trim(), "move");
       return;
     }
-    setBusy(dialog.type === "trash" ? "Moving to Trash" : "Saving changes");
+    setBusy("Saving changes");
     setDialogError("");
     try {
       if (dialog.type === "folder") {
@@ -834,10 +870,6 @@ export function App({
         );
         toast.success("File renamed");
         setSelected(new Set([file.path]));
-      }
-      if (dialog.type === "trash") {
-        const result = await api.trash(dialog.files.map((f) => f.path));
-        report(result, "moved to Trash");
       }
       setEditDialog(null);
       refresh();
@@ -859,6 +891,7 @@ export function App({
     const key = (event: globalThis.KeyboardEvent) => {
       if (
         editDialog ||
+        deletion ||
         purgeItems ||
         shortcuts ||
         findOpen ||
@@ -866,10 +899,9 @@ export function App({
         event.defaultPrevented
       )
         return;
-      if ((event.target as HTMLElement).closest('[role="menu"],.operation-details,.transfer-conflict')) return;
-      const input = (event.target as HTMLElement).closest(
-        "input,textarea,select,[contenteditable=true]",
-      );
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || target.closest('[role="menu"],.operation-details,.transfer-conflict')) return;
+      const input = target.isContentEditable || target.closest("input,textarea,select,[role='textbox']");
       if (analyzing) {
         if (event.key === "Escape" && !input) returnToFiles();
         if (event.key === "/" && !input) {
@@ -941,9 +973,15 @@ export function App({
         event.preventDefault();
         beginEdit("rename");
       }
-      if (event.key === "Delete" && selected.size && !busy) {
+      if (
+        event.key === "Delete" && !showTrash && selectedFiles.length && !busy &&
+        !event.repeat && !mod && !event.altKey &&
+        !document.querySelector('[role="menu"],[role="dialog"],[role="alertdialog"]')
+      ) {
         event.preventDefault();
-        beginEdit("trash");
+        if (event.shiftKey) {
+          if (!listing?.readOnly) beginDeletion(selectedFiles, true);
+        } else handleAction("trash");
       }
       if (event.key === "/") {
         event.preventDefault();
@@ -1008,9 +1046,7 @@ export function App({
       ? "New folder"
       : editDialog?.type === "rename"
         ? "Rename item"
-        : editDialog?.type === "move"
-          ? "Move to a folder"
-          : "Move to Trash?";
+        : "Move to a folder";
 
   return (
     <TooltipProvider delayDuration={350}>
@@ -1674,7 +1710,16 @@ export function App({
             </div>
           </header>
           <div className="workspace">
-            {usage.view && <SpaceUsagePane view={usage.view} show={usage.show} close={returnToFiles} reveal={revealUsageItem} />}
+            {usage.view && (
+              <SpaceUsagePane
+                view={usage.view}
+                show={usage.show}
+                close={returnToFiles}
+                reveal={revealUsageItem}
+                busy={!!busy}
+                deleteItem={deleteUsageItem}
+              />
+            )}
             {showTrash ? (
               <section className="trash-view">
                 <div className="trash-heading">
@@ -1943,46 +1988,42 @@ export function App({
         >
           <DialogTitle>{modalTitle}</DialogTitle>
           <DialogDescription>
-            {editDialog?.type === "trash"
-              ? `${editDialog.files.length === 1 ? `“${editDialog.files[0].name}”` : `${editDialog.files.length} items`} will move to system Trash. You can restore ${editDialog.files.length === 1 ? "it" : "them"} later.`
-              : editDialog?.type === "move"
-                ? "Enter the destination folder. Existing items are never replaced by this operation."
-                : editDialog?.type === "rename"
-                  ? "Choose a new name, including the file extension."
-                  : `Create a folder inside ${shortenPath(currentPath, session.home)}.`}
+            {editDialog?.type === "move"
+              ? "Enter the destination folder. Existing items are never replaced by this operation."
+              : editDialog?.type === "rename"
+                ? "Choose a new name, including the file extension."
+                : `Create a folder inside ${shortenPath(currentPath, session.home)}.`}
           </DialogDescription>
           <form onSubmit={submitEdit}>
-            {editDialog?.type !== "trash" && (
-              <label className="dialog-field">
-                {editDialog?.type === "move" ? "Destination path" : "Name"}
-                <input
-                  autoFocus
-                  required
-                  spellCheck={false}
-                  value={editDialog?.value || ""}
-                  disabled={!!busy}
-                  placeholder={
-                    editDialog?.type === "move"
-                      ? "~/Documents"
-                      : "Untitled folder"
+            <label className="dialog-field">
+              {editDialog?.type === "move" ? "Destination path" : "Name"}
+              <input
+                autoFocus
+                required
+                spellCheck={false}
+                value={editDialog?.value || ""}
+                disabled={!!busy}
+                placeholder={
+                  editDialog?.type === "move"
+                    ? "~/Documents"
+                    : "Untitled folder"
+                }
+                onFocus={(event) => {
+                  if (editDialog?.type === "rename") {
+                    const dot = event.currentTarget.value.lastIndexOf(".");
+                    event.currentTarget.setSelectionRange(
+                      0,
+                      dot > 0 ? dot : event.currentTarget.value.length,
+                    );
                   }
-                  onFocus={(event) => {
-                    if (editDialog?.type === "rename") {
-                      const dot = event.currentTarget.value.lastIndexOf(".");
-                      event.currentTarget.setSelectionRange(
-                        0,
-                        dot > 0 ? dot : event.currentTarget.value.length,
-                      );
-                    }
-                  }}
-                  onChange={(event) =>
-                    setEditDialog((old) =>
-                      old ? { ...old, value: event.target.value } : null,
-                    )
-                  }
-                />
-              </label>
-            )}
+                }}
+                onChange={(event) =>
+                  setEditDialog((old) =>
+                    old ? { ...old, value: event.target.value } : null,
+                  )
+                }
+              />
+            </label>
             {dialogError && (
               <p role="alert" className="form-error">
                 {dialogError}
@@ -1999,7 +2040,7 @@ export function App({
               </Button>
               <Button
                 type="submit"
-                variant={editDialog?.type === "trash" ? "danger" : "default"}
+                variant="default"
                 disabled={!!busy}
               >
                 {busy && <LoaderCircle size={15} className="spin" />}
@@ -2007,13 +2048,84 @@ export function App({
                   ? "Create folder"
                   : editDialog?.type === "rename"
                     ? "Save name"
-                    : editDialog?.type === "move"
-                      ? "Move items"
-                      : "Move to Trash"}
+                    : "Move items"}
               </Button>
             </div>
           </form>
         </DialogContent>
+      </Dialog>
+      <Dialog
+        open={!!deletion}
+        onOpenChange={(open) => {
+          if (!open && !busy) setDeletion(null);
+        }}
+      >
+        {deletion && (
+          <DialogContent
+            onOpenAutoFocus={(event) => {
+              event.preventDefault();
+              cancelDeletion.current?.focus({ preventScroll: true });
+            }}
+            onCloseAutoFocus={(event) => {
+              event.preventDefault();
+              const origin = deletionOrigin.current;
+              deletionOrigin.current = null;
+              if (document.querySelector('[role="dialog"],[role="alertdialog"]')) return;
+              const fallback = ".space-usage .usage-heading button, .file-browser";
+              const focus = origin?.isConnected && origin !== document.body && !origin.closest("[inert]")
+                ? origin : document.querySelector<HTMLElement>(fallback);
+              focus?.focus({ preventScroll: true });
+            }}
+            onEscapeKeyDown={(event) => { if (busy) event.preventDefault(); }}
+            onPointerDownOutside={(event) => { if (busy) event.preventDefault(); }}
+          >
+            <DialogTitle>
+              {deletion.errors ? "Deletion results" : deletion.permanent ? "Delete permanently?" : "Move to Trash?"}
+            </DialogTitle>
+            <DialogDescription>
+              {deletion.errors ? "Frost reported a problem with the items below." : (
+                <>
+                  {deletion.items.length === 1 ? `“${deletion.items[0].name}”` : `${deletion.items.length} items`}
+                  {deletion.permanent
+                    ? " will be permanently deleted. Folders are deleted with all their contents. This cannot be undone."
+                    : " will move to system Trash. You can restore items later."}
+                </>
+              )}
+            </DialogDescription>
+            {deletion.errors && (
+              <ul className="deletion-errors" tabIndex={0} aria-label="Item errors">
+                {deletion.errors.map(({ path, message }) => (
+                  <li key={path}>
+                    <strong>{path}</strong>
+                    <span>{message}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+            <div className="dialog-actions">
+              <Button
+                ref={cancelDeletion}
+                type="button"
+                variant="outline"
+                disabled={!!busy}
+                onClick={() => setDeletion(null)}
+              >
+                {deletion.errors ? "Close" : "Cancel"}
+              </Button>
+              {!deletion.errors && (
+                <Button
+                  type="button"
+                  variant="danger"
+                  disabled={!!busy}
+                  onClick={() => void confirmDeletion()}
+                >
+                  {busy && <LoaderCircle size={15} className="spin" />}
+                  {deletion.permanent ? "Delete permanently" : "Move to Trash"}
+                </Button>
+              )}
+            </div>
+          </DialogContent>
+        )}
       </Dialog>
       <Dialog
         open={!!purgeItems}
@@ -2109,6 +2221,7 @@ export function App({
               ["Copy / cut", "Ctrl / ⌘ C / X"],
               ["Paste", "Ctrl / ⌘ V"],
               ["Move selection to Trash", "Delete"],
+              ["Delete selection permanently", "Shift + Delete"],
               ["Extend selection", "Shift + click"],
               ["Add to selection", "Ctrl / ⌘ + click"],
               ["Close preview / clear selection", "Esc"],

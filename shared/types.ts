@@ -18,6 +18,7 @@ export interface FileEntry {
   modified: string;
   created: string;
   isSymlink: boolean;
+  deletionIdentity?: string;
   /** A dangling link can still be moved as a directory entry. */
   movableLink?: boolean;
   accessible: boolean;
@@ -60,6 +61,10 @@ export interface TrashEntry {
   originalPath: string;
   trashedAt: string;
   source?: "system" | "legacy";
+}
+export interface DeletionTarget {
+  path: string;
+  identity: string;
 }
 export interface OperationResult {
   canceled?: boolean;

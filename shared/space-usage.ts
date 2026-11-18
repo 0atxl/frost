@@ -6,6 +6,7 @@ export interface UsageItem {
   size: number;
   excluded?: boolean;
   isSymlink?: boolean;
+  deletionIdentity?: string;
 }
 
 export interface UsageCursor {

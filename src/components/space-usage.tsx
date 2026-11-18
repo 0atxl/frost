@@ -13,6 +13,7 @@ import {
   FolderOpen,
   Link,
   LoaderCircle,
+  Trash2,
 } from "lucide-react";
 import type {
   UsageCursor,
@@ -37,12 +38,14 @@ function percent(size: number, total: number) {
 function MapView({
   folder,
   selected,
-  activate,
+  select,
+  open,
   provisional,
 }: {
   folder: UsageFolder;
   selected: string | null;
-  activate: (item: UsageItem) => void;
+  select: (item: UsageItem) => void;
+  open: (item: UsageItem) => void;
   provisional: boolean;
 }) {
   const element = useRef<HTMLDivElement>(null);
@@ -111,7 +114,17 @@ function MapView({
             title={label}
             aria-pressed={selected === item.name}
             tabIndex={-1}
-            onClick={() => activate(item)}
+            onClick={(event) => {
+              event.currentTarget.focus({ preventScroll: true });
+              select(item);
+            }}
+            onDoubleClick={() => open(item)}
+            onKeyDown={(event) => {
+              if (event.key === "Enter" && item.kind === "folder" && !event.repeat) {
+                event.preventDefault();
+                open(item);
+              }
+            }}
           >
             {rect.width >= 72 && rect.height >= 28 && (
               <span>
@@ -134,11 +147,15 @@ function Items({
   show,
   reveal,
   provisional,
+  busy,
+  deleteItem,
 }: {
   folder: UsageFolder;
   show: (name: string, cursor?: UsageCursor) => void;
   reveal: (item: UsageItem) => void;
   provisional: boolean;
+  busy: boolean;
+  deleteItem: (item: UsageItem, permanent: boolean) => void;
 }) {
   const [selectedName, setSelectedName] = useState<string | null>(null);
   const selected = folder.items.find((item) => item.name === selectedName);
@@ -150,13 +167,25 @@ function Items({
     getScrollElement: () => scroll.current,
     overscan: 6,
   });
-  function activate(item: UsageItem) {
-    if (!provisional && item.kind === "folder" && !item.excluded) {
+  function canOpen(item: UsageItem | undefined): item is UsageItem {
+    return !provisional && item?.kind === "folder" && !item.excluded;
+  }
+  function open(item: UsageItem) {
+    if (canOpen(item))
       show((folder.path === "/" ? "" : folder.path) + "/" + item.name);
-    } else {
-      setSelectedName(item.name);
-      rows.scrollToIndex(folder.items.indexOf(item), { align: "auto" });
-    }
+  }
+  const canDelete = !provisional && !busy && !!selected?.deletionIdentity && !selected.excluded;
+  function deleteFromKeys(event: KeyboardEvent<HTMLDivElement>) {
+    if (event.key !== "Delete" || event.repeat || event.defaultPrevented ||
+        event.altKey || event.ctrlKey || event.metaKey || !canDelete || !selected)
+      return;
+    const target = event.target;
+    if (!(target instanceof HTMLElement) || !event.currentTarget.contains(target) ||
+        target.isContentEditable || target.closest("input,textarea,select,[role='textbox']") ||
+        document.querySelector('[role="menu"],[role="dialog"],[role="alertdialog"]'))
+      return;
+    event.preventDefault();
+    deleteItem(selected, event.shiftKey);
   }
   function move(event: KeyboardEvent, index: number) {
     const positions: Record<string, number> = {
@@ -183,12 +212,16 @@ function Items({
       show(folder.path, { name: item.name, size: item.size, direction });
   }
   return (
-    <>
+    <div className="usage-results" onKeyDown={deleteFromKeys}>
       <div className="usage-views">
         <MapView
           folder={folder}
           selected={selected?.name ?? null}
-          activate={activate}
+          select={(item) => {
+            setSelectedName(item.name);
+            rows.scrollToIndex(folder.items.indexOf(item), { align: "auto" });
+          }}
+          open={open}
           provisional={provisional}
         />
         <div
@@ -212,8 +245,17 @@ function Items({
                     data-row={row.index}
                     style={{ transform: `translateY(${row.start}px)` }}
                     aria-pressed={selected?.name === item.name}
-                    onClick={() => activate(item)}
-                    onKeyDown={(event) => move(event, row.index)}
+                    onFocus={() => setSelectedName(item.name)}
+                    onClick={() => setSelectedName(item.name)}
+                    onDoubleClick={() => open(item)}
+                    onKeyDown={(event) => {
+                      if (event.key === "Enter" && canOpen(item)) {
+                        event.preventDefault();
+                        if (!event.repeat) open(item);
+                        return;
+                      }
+                      move(event, row.index);
+                    }}
                     title={
                       item.excluded
                         ? item.name + " · Excluded from this scan"
@@ -285,6 +327,10 @@ function Items({
         </div>
       </div>
       <div className="usage-selection">
+        {selected && <span className="usage-selected-name" title={selected.name}>{selected.name}</span>}
+        <Button size="sm" disabled={!canOpen(selected)} onClick={() => selected && open(selected)}>
+          <FolderOpen size={14} /> Open folder
+        </Button>
         <Button
           size="sm"
           disabled={provisional || !selected}
@@ -292,8 +338,16 @@ function Items({
         >
           <FolderOpen size={14} /> Reveal in folder
         </Button>
+        <Button
+          size="sm"
+          disabled={!canDelete}
+          aria-keyshortcuts="Delete"
+          onClick={() => canDelete && selected && deleteItem(selected, false)}
+        >
+          <Trash2 size={14} /> Move to Trash
+        </Button>
       </div>
-    </>
+    </div>
   );
 }
 
@@ -302,11 +356,15 @@ export function SpaceUsagePane({
   show,
   close,
   reveal,
+  busy,
+  deleteItem,
 }: {
   view: UsageView;
   show: (path: string, cursor?: UsageCursor) => void;
   close: () => void;
   reveal: (item: UsageItem) => void;
+  busy: boolean;
+  deleteItem: (item: UsageItem, permanent: boolean) => void;
 }) {
   const scanning = view.scanning;
   const back = useRef<HTMLButtonElement>(null);
@@ -341,6 +399,8 @@ export function SpaceUsagePane({
           show={show}
           reveal={reveal}
           provisional={scanning}
+          busy={busy}
+          deleteItem={deleteItem}
         />
       ) : (
         <div className="usage-message">
