@@ -10,7 +10,7 @@ import type {
   DesktopApplication,
   FindResponse,
 } from "../../shared/types";
-import { OperationCanceled, type ControlAction, type OperationEvent, type OperationProgress } from "../../shared/progress";
+import { OperationCanceled, type ConflictAnswer, type ControlAction, type OperationEvent, type OperationProgress } from "../../shared/progress";
 import type { UsageCursor, UsageEvent } from "../../shared/space-usage";
 import type { FolderWatchEvent } from "../../shared/folder-watch";
 export type OnProgress = (progress: OperationProgress, measuredAt: number) => void;
@@ -43,11 +43,13 @@ async function request<T>(url: string, options?: RequestInit): Promise<T> {
 function post<T>(url: string, data: unknown) {
   return request<T>(url, { method: "POST", body: JSON.stringify(data) });
 }
-async function operation<T>(url: string, data: Record<string, unknown>, onProgress?: OnProgress): Promise<T> {
+async function operation<T>(url: string, data: Record<string, unknown>, onProgress?: OnProgress,
+  signal?: AbortSignal, onCompleted?: (source: string) => void): Promise<T> {
   if (!onProgress) return post<T>(url, data);
   const response = await responseFor(url, {
     method: "POST",
     body: JSON.stringify({ ...data, progress: true }),
+    signal,
   });
   const reader = response.body?.getReader();
   if (!reader) throw new Error("Operation updates are unavailable. Check the destination before retrying.");
@@ -69,6 +71,7 @@ async function operation<T>(url: string, data: Record<string, unknown>, onProgre
         if (!line) continue;
         const event: OperationEvent<T> = JSON.parse(line);
         if (event.type === "progress") onProgress(event.progress, event.measuredAt);
+        else if (event.type === "completed") onCompleted?.(event.source);
         else if (event.type === "result") return event.result;
         else if (event.type === "canceled") throw new OperationCanceled();
         else throw new Error(event.error);
@@ -150,6 +153,8 @@ export const api = {
   },
   controlOperation: (id: string, action: ControlAction) =>
     post<{ ok: boolean }>("/api/operation-control", { id, action }),
+  answerConflict: (id: string, conflict: string, answer: ConflictAnswer) =>
+    post<{ ok: boolean }>("/api/transfer-conflict", { id, conflict, ...answer }),
   lockStatus: () => request<LockStatus>("/api/auth/status"),
   unlock: (key: string, setup = false) =>
     post<LockStatus>("/api/auth/unlock", { key, setup }),
@@ -201,8 +206,10 @@ export const api = {
     operation<Pick<FileEntry, "name" | "path">>("/api/compress", { paths }, onProgress),
   extract: (path: string, onProgress?: OnProgress) =>
     operation<Pick<FileEntry, "name" | "path">>("/api/extract", { path }, onProgress),
-  transfer: (paths: string[], destination: string, mode: "copy" | "move", onProgress?: OnProgress) =>
-    operation<OperationResult>("/api/transfer", { paths, destination, mode }, onProgress),
+  transfer: (paths: string[], destination: string, mode: "copy" | "move", onProgress?: OnProgress,
+    signal?: AbortSignal, onCompleted?: (source: string) => void) =>
+    operation<OperationResult>("/api/transfer", { paths, destination, mode, conflicts: !!onProgress },
+      onProgress, signal, onCompleted),
   trash: (paths: string[]) => post<OperationResult>("/api/trash", { paths }),
   listTrash: () => request<TrashEntry[]>("/api/trash"),
   restore: (id: string) => post<FileEntry>("/api/restore", { id }),

@@ -469,6 +469,16 @@ export async function createApp(options: AppOptions) {
             json(res, { ok: true });
             return;
           }
+          if (url.pathname === "/api/transfer-conflict") {
+            const choice = data.choice;
+            if (choice !== "keep-both" && choice !== "skip" && choice !== "cancel")
+              throw new FileError("Unknown conflict choice.");
+            operationJobs.answer(string(data.id), cookie, string(data.conflict), {
+              choice, applyToRemaining: data.applyToRemaining === true,
+            });
+            json(res, { ok: true });
+            return;
+          }
           if (url.pathname === "/api/compress") {
             const inputs = paths(data.paths);
             if (data.progress === true) {
@@ -498,8 +508,10 @@ export async function createApp(options: AppOptions) {
               throw new FileError("Choose copy or move.");
             const inputs = paths(data.paths), destination = string(data.destination), mode = data.mode;
             if (data.progress === true) {
+              const interactive = data.conflicts === true;
               await operationJobs.stream(res, lock, cookie, (report, control) =>
-                files.transfer(inputs, destination, mode, report, control),
+                files.transfer(inputs, destination, mode, report, control, interactive),
+                interactive,
               );
               return;
             }

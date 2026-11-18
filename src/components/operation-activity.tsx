@@ -1,6 +1,8 @@
-import { lazy, Suspense, useEffect, useRef, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { Check, ChevronDown, CircleAlert, Pause, Play } from "lucide-react";
 import type { Activity, Operations } from "../lib/operations";
+import type { ConflictChoice, TransferConflict } from "../../shared/progress";
+import { api } from "../lib/api";
 import { formatSize, shortenPath } from "../lib/utils";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
@@ -15,8 +17,9 @@ const verbs = {
 function percentage(item: Activity) {
   if (item.status === "success") return 100;
   const { processedBytes, totalBytes, completedItems, totalItems } = item.progress;
-  const done = item.kind === "move" ? completedItems ?? 0 : processedBytes;
-  const total = item.kind === "move" ? totalItems : totalBytes;
+  const renaming = item.kind === "move" && !item.progress.transferStep;
+  const done = renaming ? completedItems ?? 0 : processedBytes;
+  const total = renaming ? totalItems : totalBytes;
   return total ? Math.min(99, Math.floor(done / total * 100)) : null;
 }
 function work(item: Activity) {
@@ -32,8 +35,11 @@ function label(item: Activity) {
   const names = verbs[item.kind];
   if (item.status !== "running") return names[item.status === "success" ? 1 : item.status === "error" ? 2 : 3];
   const control = controlState(item);
+  const step = item.progress.transferStep;
   const verb = control === "paused" ? "Paused" : control === "pausing" ? "Pausing…" :
-    control === "canceling" ? "Canceling…" : names[0];
+    control === "canceling" ? "Canceling…" : step === "verifying" ? "Verifying copy" :
+    step === "removing" ? "Removing source" : names[0];
+  if (step === "verifying" || step === "removing") return verb;
   const percent = percentage(item);
   return percent === null ? verb : `${verb} · ${percent}%`;
 }
@@ -96,7 +102,8 @@ export function OperationActivity({ operations, floating = false, theme, home }:
     ? `${item.sources.length} items` : basename(source);
   const control = controlState(item);
   const live = item.status === "running";
-  const showControls = live && !!item.progress.jobId && (item.kind !== "move" || item.sources.length > 1);
+  const showControls = live && !!item.progress.jobId;
+  const showBytes = item.kind !== "move" || !!item.progress.transferStep;
   const paused = control === "paused";
   const tone = item.status === "error" || item.status === "partial" ? "error" :
     item.status === "canceled" || (live && control === "canceling") ? "neutral" :
@@ -144,9 +151,9 @@ export function OperationActivity({ operations, floating = false, theme, home }:
       </div>
       <div className="operation-chart" role="progressbar" aria-label={verbs[item.kind][0]}
         aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? undefined}
-        aria-valuetext={percent === null ? (item.kind === "move" ? "Renaming items" : work(item)) : `${percent}%`}>
+        aria-valuetext={percent === null ? (showBytes ? work(item) : "Renaming items") : `${percent}%`}>
         {percent !== null && <div className="operation-fill" style={{ width: `${percent}%` }} />}
-        {item.kind !== "move" && item.points.length >= 2 && <div className="operation-line" aria-hidden="true">
+        {showBytes && item.points.length >= 2 && <div className="operation-line" aria-hidden="true">
           <Suspense fallback={null}>
             <SpeedChart points={item.points} speed={item.speed} theme={theme} tone={tone}
               paused={!live || control !== "active"} />
@@ -154,19 +161,21 @@ export function OperationActivity({ operations, floating = false, theme, home }:
         </div>}
       </div>
       <div className="operation-measurements">
-        <span>{item.kind === "move"
+        <span>{!showBytes
           ? `${item.completed.length || item.progress.completedItems || 0} of ${item.sources.length} items moved`
           : `${work(item)}${item.progress.totalBytes !== null ? ` of ${formatSize(item.progress.totalBytes)}` : ""}`}</span>
-        {item.kind !== "move" && live && control === "active" && item.samples.length >= 2 &&
+        {showBytes && live && control === "active" && item.samples.length >= 2 &&
           <span>{formatSize(Math.round(item.speed))}/s</span>}
       </div>
       <div className="operation-result" role="status">
+        {live && showBytes && item.progress.totalItems !== undefined && item.progress.totalItems > 1 &&
+          <span>{item.progress.completedItems} of {item.progress.totalItems} items completed</span>}
         {live && item.controlError && <span role="alert">{item.controlError}</span>}
         {item.status === "success" ? <><Check size={12} /><span>{item.message}</span></> : null}
         {item.status === "error" || item.status === "partial"
           ? <><CircleAlert size={12} /><span>{item.message}</span></>
           : item.status === "running" && item.progress.phase !== "running" ? <span>{item.progress.phase === "queued" ? "Waiting for earlier operations" : "Preparing"}</span> : null}
-        {item.status === "canceled" && item.kind !== "move" && item.completed.length > 0 && <span>{item.completed.length} items completed</span>}
+        {item.status === "canceled" && <span>{item.message}</span>}
         {retained > 0 && (
           <button className="operation-details-button" onClick={() => operations.showDetails(true)}>
             Details{retained > 1 ? ` · ${retained}` : ""}
@@ -207,6 +216,59 @@ export function OperationDetails({ operations }: { operations: Operations }) {
             </section>
           ))}
           {!results.length && <p>No unresolved results.</p>}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+export function TransferConflictDialog({ operations }: { operations: Operations }) {
+  const { items } = useSyncExternalStore(operations.subscribe, operations.getSnapshot);
+  const item = items.find((item) => item.status === "running" && item.progress.conflict);
+  const conflict = item?.progress.conflict;
+  const job = item?.progress.jobId;
+  return conflict && job
+    ? <ConflictPrompt key={conflict.id} job={job} conflict={conflict} />
+    : null;
+}
+
+function ConflictPrompt({ job, conflict }: { job: string; conflict: TransferConflict }) {
+  const [apply, setApply] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState("");
+  async function choose(choice: ConflictChoice) {
+    if (sending) return;
+    setSending(true);
+    setError("");
+    try {
+      await api.answerConflict(job, conflict.id, { choice, applyToRemaining: apply });
+      // The stream acknowledges this decision by clearing or replacing the prompt.
+    } catch (error) {
+      setError((error as Error).message);
+      setSending(false);
+    }
+  }
+  return (
+    <Dialog open>
+      <DialogContent className="transfer-conflict" showCloseButton={false}
+        onEscapeKeyDown={(event) => { event.preventDefault(); void choose("cancel"); }}
+        onPointerDownOutside={(event) => event.preventDefault()}>
+        <DialogTitle>“{basename(conflict.destination)}” already exists</DialogTitle>
+        <DialogDescription>
+          {conflict.source === conflict.destination
+            ? "Keep Both creates a numbered copy beside the original."
+            : `Keep Both gives the incoming item a numbered name in ${parent(conflict.destination)}.`}
+        </DialogDescription>
+        <p>Incoming item <code>{conflict.source}</code></p>
+        <label>
+          <input type="checkbox" checked={apply} disabled={sending}
+            onChange={(event) => setApply(event.target.checked)} /> Apply to later conflicts in this batch
+        </label>
+        {error && <p role="alert" className="form-error">{error}</p>}
+        <div className="dialog-actions">
+          <Button variant="outline" disabled={sending} onClick={() => void choose("cancel")}>Cancel remaining</Button>
+          <Button variant="outline" disabled={sending} onClick={() => void choose("skip")}>Skip</Button>
+          <Button disabled={sending} onClick={() => void choose("keep-both")}>Keep Both</Button>
         </div>
       </DialogContent>
     </Dialog>

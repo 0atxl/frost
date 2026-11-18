@@ -18,6 +18,8 @@ export interface FileEntry {
   modified: string;
   created: string;
   isSymlink: boolean;
+  /** A dangling link can still be moved as a directory entry. */
+  movableLink?: boolean;
   accessible: boolean;
   writable: boolean;
 }
@@ -61,6 +63,9 @@ export interface TrashEntry {
 }
 export interface OperationResult {
   canceled?: boolean;
+  skipped?: string[];
+  /** Keep Both on a move back into the source folder makes a second entry. */
+  copiedInPlace?: string[];
   completed: string[];
   errors: { path: string; message: string }[];
   trashIds?: string[];

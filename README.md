@@ -43,8 +43,8 @@ The development UI uses port 4317 and proxies the filesystem service on port 431
 - Full path entry, `~` expansion, back/forward/up navigation, Favorites, and pinned folders. Right-click a folder to pin or unpin it, or right-click empty space to pin the current folder.
 - Grid and list layouts, sorting, hidden files, and filename filtering within the current folder.
 - A Spotlight-style Find panel with fuzzy filename matching, text-content search, optional subfolders, keyboard navigation, and matching-line previews. Open it with Find or Ctrl/Cmd + K.
-- Drag-selection rectangles with edge scrolling, keyboard selection, copy/cut/paste, folder creation, rename, and moves within a filesystem.
-- Longer copies, ZIP operations and batch moves show activity in the Inspector or status bar. Pause stops at the next safe boundary. Resume continues the same job. Cancel keeps completed copies and moves, and discards unfinished output where Frost can identify it. Closing the activity panel only collapses it. Closing the tab or locking Frost while a job is paused cancels it.
+- Drag-selection rectangles with edge scrolling, keyboard selection, copy/cut/paste, folder creation, and rename. Paste and Move to offer Keep Both, Skip, and Cancel remaining when names collide.
+- Longer copies, moves, and ZIP operations show activity in the Inspector or status bar. Pause stops at the next safe boundary. Resume continues the same job. Cancel keeps completed items. Details lists any partial output. Closing the tab or locking Frost cancels transfers and paused archive jobs.
 - Right-click files or folders to compress them into a ZIP beside the selection. Right-click a ZIP, TAR.GZ, or TGZ file to extract it into the folder named in the menu. Extraction allows up to 10,000 entries and 8 GiB of file contents. Frost rejects links and special files.
 - System Trash with restore, Undo when the desktop returns the new Trash item, permanent deletion, and confirmed emptying. Old Frost Trash items remain available for recovery.
 - Mounted drives and volumes in the Devices sidebar, refreshed every eight seconds. Unmounted volumes are labeled through their tooltip and remain disabled; mount or unlock them using the system desktop.
@@ -130,7 +130,8 @@ Earlier private Trash contents remain under `FROST_DATA_DIR/trash`. They are inc
 - Find does not index the filesystem, extract text from PDF/Office documents, or search inside archives. The toolbar filter still searches only filenames in the open folder.
 - Browser media playback depends on installed browser codecs. Use Open in default app for unsupported movies. Password-protected PDFs need an external reader.
 - Text previews stop at 256 KB. Very large images keep their file icon. Folder sizes are not calculated recursively.
-- Moves between filesystems remain unsupported; copy works between them. System Trash support depends on the mount and the desktop.
+- Moves across filesystems copy the item and verify file contents, link targets and directory entries before removing the source. A selection containing a mount point must be transferred in separate parts. System Trash support depends on the mount and the desktop.
+- Cross-filesystem moves create new inodes. Ownership, extended attributes, ACLs and hard-link relationships can differ at the destination. Folder copies and same-filesystem moves require the mount to support Linux no-replace rename.
 - No directory merging, overwrite workflow, filesystem repair, drive formatting, or phone management.
 
 ## CI and releases

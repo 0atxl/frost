@@ -1274,6 +1274,17 @@
     gap: 6px;
     margin-top: 20px;
   }
+  .transfer-conflict {
+    overflow-wrap: anywhere;
+  }
+  .transfer-conflict > label {
+    display: block;
+    margin-top: 16px;
+    font-size: 12px;
+  }
+  .transfer-conflict .dialog-actions {
+    flex-wrap: wrap;
+  }
   .form-error {
     font-size: 12px;
     color: var(--danger);

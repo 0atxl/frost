@@ -85,7 +85,7 @@ import { OpenWithSubmenu } from "./components/open-with";
 import { ViewOptions } from "./components/view-options";
 import { FindPanel } from "./components/find-panel";
 import { Operations } from "./lib/operations";
-import { OperationActivity, OperationDetails, OperationStatus } from "./components/operation-activity";
+import { OperationActivity, OperationDetails, OperationStatus, TransferConflictDialog } from "./components/operation-activity";
 import { SpaceUsagePane, UsageStatus } from "./components/space-usage";
 import { useSpaceUsage } from "./lib/use-space-usage";
 import { useFolderRefresh } from "./lib/use-folder-refresh";
@@ -101,6 +101,7 @@ interface EditDialog {
   value: string;
 }
 interface ClipboardState {
+  id: string;
   mode: "copy" | "move";
   files: FileEntry[];
 }
@@ -130,6 +131,8 @@ export function App({
   onIdleChange: (minutes: number) => Promise<void>;
 }) {
   const [operations] = useState(() => new Operations());
+  const transferRequest = useRef<AbortController | null>(null);
+  useEffect(() => () => transferRequest.current?.abort(), []);
   const usage = useSpaceUsage();
   const analyzing = !!usage.view;
   const [revealPath, setRevealPath] = useState<string | null>(null);
@@ -597,7 +600,7 @@ export function App({
     if (
       type === "folder"
         ? listing?.readOnly
-        : files.some((file) => !file.writable)
+        : fileActionDisabled(type, files, listing?.readOnly)
     )
       return;
     setDialogError("");
@@ -645,7 +648,7 @@ export function App({
     if (action === "move") beginEdit("move", files);
     if (action === "trash") beginEdit("trash", files);
     if (action === "copy" || action === "cut") {
-      setClipboard({ mode: action === "cut" ? "move" : "copy", files });
+      setClipboard({ id: crypto.randomUUID(), mode: action === "cut" ? "move" : "copy", files });
       toast(
         `${files.length} ${files.length === 1 ? "item" : "items"} ready to ${action === "cut" ? "move" : "copy"}`,
         { description: "Open the destination folder and paste." },
@@ -762,52 +765,61 @@ export function App({
         },
       );
   }
+  async function transfer(files: FileEntry[], destination: string, mode: "copy" | "move") {
+    if (transferRequest.current) return;
+    const request = new AbortController();
+    transferRequest.current = request;
+    const paths = files.map((file) => file.path);
+    const activity = operations.start(mode, paths, destination);
+    const cutId = mode === "move" && clipboard?.mode === "move" ? clipboard.id : undefined;
+    const removeFromCut = (completed: string[]) => {
+      if (!cutId || !completed.length) return;
+      const moved = new Set(completed);
+      setClipboard((old) => {
+        if (old?.id !== cutId) return old;
+        const remaining = old.files.filter((file) => !moved.has(file.path));
+        return remaining.length ? { ...old, files: remaining } : null;
+      });
+    };
+    setBusy(mode === "copy" ? "Copying files" : "Moving files");
+    try {
+      const result = await api.transfer(paths, destination, mode, activity.onProgress, request.signal, (source) => {
+        activity.onCompleted(source);
+        removeFromCut([source]);
+      });
+      removeFromCut(result.completed);
+      const verb = mode === "copy" ? "copied" : "moved";
+      const inPlace = result.copiedInPlace?.length ?? 0;
+      const counts = [`${result.completed.length - inPlace} ${verb}`];
+      if (inPlace) counts.push(`${inPlace} copied in place`);
+      if (result.skipped?.length) counts.push(`${result.skipped.length} skipped`);
+      if (result.errors.length) counts.push(`${result.errors.length} failed`);
+      const message = counts.join(", ");
+      if (!activity.finish(message, result)) toast(message);
+    } catch (error) {
+      if (!request.signal.aborted) activity.fail(error);
+    } finally {
+      transferRequest.current = null;
+      if (!request.signal.aborted) {
+        setBusy("");
+        refresh();
+      }
+    }
+  }
   async function paste() {
     if (!clipboard || busy || !listing || listing.readOnly) return;
-    setBusy(clipboard.mode === "copy" ? "Copying files" : "Moving files");
-    const activity = operations.start(clipboard.mode, clipboard.files.map((file) => file.path), currentPath);
-    try {
-      const result = await api.transfer(
-        clipboard.files.map((f) => f.path),
-        currentPath,
-        clipboard.mode,
-        activity.onProgress,
-      );
-      const verb = clipboard.mode === "copy" ? "copied" : "moved";
-      if (!activity.finish(`${result.completed.length} ${verb}${result.errors.length ? `, ${result.errors.length} skipped` : ""}`, result))
-        report(result, verb);
-      if (clipboard.mode === "move")
-        setClipboard(
-          result.errors.length || result.canceled
-            ? {
-                ...clipboard,
-                files: clipboard.files.filter((file) => !result.completed.includes(file.path)),
-              }
-            : null,
-        );
-      refresh();
-    } catch (e) {
-      activity.fail(e);
-      refresh();
-    } finally {
-      setBusy("");
-    }
+    await transfer(clipboard.files, currentPath, clipboard.mode);
   }
   async function submitEdit(event: FormEvent) {
     event.preventDefault();
     if (!editDialog || busy) return;
     const dialog = editDialog;
-    const activity = dialog.type === "move"
-      ? operations.start("move", dialog.files.map((file) => file.path), dialog.value.trim())
-      : null;
-    if (activity) setEditDialog(null);
-    setBusy(
-      dialog.type === "trash"
-        ? "Moving to Trash"
-        : dialog.type === "move"
-          ? "Moving files"
-          : "Saving changes",
-    );
+    if (dialog.type === "move") {
+      setEditDialog(null);
+      await transfer(dialog.files, dialog.value.trim(), "move");
+      return;
+    }
+    setBusy(dialog.type === "trash" ? "Moving to Trash" : "Saving changes");
     setDialogError("");
     try {
       if (dialog.type === "folder") {
@@ -823,16 +835,6 @@ export function App({
         toast.success("File renamed");
         setSelected(new Set([file.path]));
       }
-      if (dialog.type === "move") {
-        const result = await api.transfer(
-          dialog.files.map((f) => f.path),
-          dialog.value.trim(),
-          "move",
-          activity!.onProgress,
-        );
-        if (!activity!.finish(`${result.completed.length} moved${result.errors.length ? `, ${result.errors.length} skipped` : ""}`, result))
-          report(result, "moved");
-      }
       if (dialog.type === "trash") {
         const result = await api.trash(dialog.files.map((f) => f.path));
         report(result, "moved to Trash");
@@ -840,8 +842,7 @@ export function App({
       setEditDialog(null);
       refresh();
     } catch (e) {
-      if (activity) { activity.fail(e); refresh(); }
-      else setDialogError((e as Error).message);
+      setDialogError((e as Error).message);
     } finally {
       setBusy("");
     }
@@ -865,7 +866,7 @@ export function App({
         event.defaultPrevented
       )
         return;
-      if ((event.target as HTMLElement).closest('[role="menu"],.operation-details')) return;
+      if ((event.target as HTMLElement).closest('[role="menu"],.operation-details,.transfer-conflict')) return;
       const input = (event.target as HTMLElement).closest(
         "input,textarea,select,[contenteditable=true]",
       );
@@ -1925,6 +1926,7 @@ export function App({
         </main>
       </div>
       <OperationDetails operations={operations} />
+      <TransferConflictDialog operations={operations} />
       <Dialog
         open={!!editDialog}
         onOpenChange={(value) => {

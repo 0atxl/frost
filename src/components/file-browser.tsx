@@ -141,7 +141,9 @@ export function fileActionDisabled(
       readOnly ||
       files.some((file) => !file.writable || !file.accessible || file.isSymlink)
     );
-  return ["rename", "cut", "move", "trash"].includes(action)
+  if (action === "cut" || action === "move")
+    return readOnly || files.some((file) => !file.writable && !file.movableLink);
+  return ["rename", "trash"].includes(action)
     ? files.some((file) => !file.writable)
     : ["open", "new-tab", "preview", "external", "open-with"].includes(
         action,

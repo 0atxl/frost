@@ -3,7 +3,8 @@ import path from "node:path";
 import os from "node:os";
 import { randomUUID } from "node:crypto";
 import mime from "mime-types";
-import { OperationCanceled, type OperationProgress, type ProgressListener } from "../shared/progress.js";
+import { OperationCanceled, type ProgressListener } from "../shared/progress.js";
+import { transferItems } from "./transfer.js";
 import type { OperationControl } from "./operation-control.js";
 import type {
   FileEntry,
@@ -32,7 +33,7 @@ export function errorMessage(error: unknown): string {
   if (code === "EEXIST" || code === "ENOTEMPTY")
     return "An item with that name already exists. Choose another name.";
   if (code === "EXDEV")
-    return "Moving between filesystems is not supported yet. Copy the item to the destination instead.";
+    return "This action requires both paths to be on the same filesystem.";
   return error instanceof Error
     ? error.message
     : "The operation could not be completed.";
@@ -128,7 +129,7 @@ export function classify(
   else if (archiveExtensions.has(extension)) kind = "archive";
   return { kind, mime: isDirectory ? "inode/directory" : media, extension };
 }
-function within(parent: string, child: string) {
+export function within(parent: string, child: string) {
   const rel = path.relative(parent, child);
   return (
     rel === "" ||
@@ -260,7 +261,7 @@ export class FileSystem {
     this.check(real);
     return real;
   }
-  async mutationPath(input: string) {
+  async mutationPath(input: string, allowDanglingLink = false) {
     const absolute = this.expand(input);
     const parent = await this.resolve(path.dirname(absolute));
     const entry = path.join(parent, path.basename(absolute));
@@ -270,7 +271,13 @@ export class FileSystem {
         "This folder contains Frost or its data and cannot be moved.",
         403,
       );
-    await this.resolve(entry);
+    try {
+      await this.resolve(entry);
+    } catch (error) {
+      if (!allowDanglingLink || (error as NodeJS.ErrnoException).code !== "ENOENT" ||
+          !(await fs.lstat(entry)).isSymbolicLink()) throw error;
+      this.check(path.resolve(parent, await fs.readlink(entry)));
+    }
     return entry;
   }
   private validName(name: string) {
@@ -346,19 +353,20 @@ export class FileSystem {
     const lstat = await fs.lstat(absolute);
     signal?.throwIfAborted();
     let stat = lstat,
-      accessible = true;
+      accessible = true, dangling = false;
     try {
       const resolved = await this.resolve(absolute);
       signal?.throwIfAborted();
       stat = await fs.stat(resolved);
-    } catch {
+    } catch (error) {
       signal?.throwIfAborted();
       accessible = false;
+      dangling = lstat.isSymbolicLink() && (error as NodeJS.ErrnoException).code === "ENOENT";
     }
     signal?.throwIfAborted();
     if (!stat.isFile() && !stat.isDirectory() && !lstat.isSymbolicLink())
       accessible = false;
-    const writable = accessible && (await this.writable(path.dirname(absolute)));
+    const parentWritable = (accessible || dangling) && (await this.writable(path.dirname(absolute)));
     signal?.throwIfAborted();
     return {
       name: path.basename(absolute),
@@ -369,7 +377,8 @@ export class FileSystem {
       created: stat.birthtime.toISOString(),
       isSymlink: lstat.isSymbolicLink(),
       accessible,
-      writable,
+      writable: accessible && parentWritable,
+      ...(dangling && parentWritable ? { movableLink: true } : {}),
     };
   }
   async list(input: string, hidden = false, signal?: AbortSignal): Promise<DirectoryListing> {
@@ -458,189 +467,12 @@ export class FileSystem {
     mode: "copy" | "move",
     report?: ProgressListener,
     control?: OperationControl,
+    interactive = false,
   ): Promise<OperationResult> {
-    return this.exclusive(async () => {
-      const result: OperationResult = { completed: [], errors: [] };
-      const progress: OperationProgress = {
-        processedBytes: 0,
-        totalBytes: null,
-        phase: "preparing",
-        destination: parent,
-        ...(mode === "move" ? { completedItems: 0, totalItems: paths.length } : {}),
-      };
-      const publish = () => report?.({ ...progress });
-      publish();
-      // Rename moves need no walk or byte copying. Preserve their fast path.
-      if (mode === "copy" && report) {
-        let total = 0;
-        try {
-          for (const input of paths) {
-            const source = this.expand(input);
-            const real = await this.resolve(source);
-            if (within(real, this.dataDir)) throw new FileError("Internal data");
-            total += await this.copySize(source, control);
-          }
-          progress.totalBytes = Number.isSafeInteger(total) ? total : null;
-        } catch (error) {
-          if (error instanceof OperationCanceled) throw error;
-          // An unreadable or changing tree must not prevent other items copying.
-          progress.totalBytes = null;
-        }
-      }
-      progress.phase = "running";
-      publish();
-      for (const input of paths) {
-        let copyingTo: string | undefined;
-        try {
-          await control?.checkpoint();
-          const source =
-            mode === "move"
-              ? await this.mutationPath(input)
-              : this.expand(input);
-          const realSource = await this.resolve(source);
-          const dest = await this.destination(parent, path.basename(source));
-          if (within(realSource, dest))
-            throw new FileError(
-              "A folder cannot be copied or moved into itself.",
-            );
-          if (within(realSource, this.dataDir))
-            throw new FileError(
-              "This folder contains Frost’s internal data. Choose a subfolder.",
-            );
-          progress.source = source;
-          progress.destination = dest;
-          publish();
-          if (mode === "copy") {
-            copyingTo = report ? dest : undefined;
-            if (report) {
-              await this.copyMeasured(source, dest, (bytes) => {
-                progress.processedBytes += bytes;
-                if (progress.totalBytes !== null && progress.processedBytes > progress.totalBytes)
-                  progress.totalBytes = null;
-                publish();
-              }, control);
-            } else {
-              await fs.cp(source, dest, {
-                recursive: true, force: false, errorOnExist: true,
-                dereference: false, verbatimSymlinks: true,
-              });
-            }
-          } else await fs.rename(source, dest);
-          result.completed.push(input);
-          if (mode === "move") {
-            progress.completedItems = result.completed.length;
-            publish();
-          }
-        } catch (error) {
-          if (error instanceof OperationCanceled) {
-            result.canceled = true;
-            if (copyingTo && await exists(copyingTo).catch(() => false))
-              (result.partialPaths ??= []).push(copyingTo);
-            break;
-          }
-          result.errors.push({ path: input, message: errorMessage(error) });
-          if (copyingTo && await exists(copyingTo).catch(() => false))
-            (result.partialPaths ??= []).push(copyingTo);
-        }
-      }
-      return result;
-    }, control);
-  }
-  private async copySize(source: string, control?: OperationControl): Promise<number> {
-    await control?.checkpoint();
-    this.check(source);
-    const stat = await fs.lstat(source);
-    if (stat.isSymbolicLink()) return 0;
-    if (stat.isFile()) return stat.size;
-    if (!stat.isDirectory()) throw new FileError("Unknown copy size");
-    let bytes = 0;
-    for (const name of await fs.readdir(source))
-      bytes += await this.copySize(path.join(source, name), control);
-    return bytes;
-  }
-  private async copyMeasured(source: string, dest: string, advance: (bytes: number) => void, control?: OperationControl): Promise<void> {
-    await control?.checkpoint();
-    const info = await fs.lstat(source);
-    if (info.isFile()) return this.copyFileMeasured(source, dest, advance, control);
-    if (!info.isDirectory()) {
-      // Preserve links verbatim and retain Node's handling of special files.
-      await fs.cp(source, dest, { force: false, errorOnExist: true, dereference: false, verbatimSymlinks: true });
-      return;
-    }
-    const flags = fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW;
-    const input = await fs.open(source, flags);
-    try {
-      await fs.mkdir(dest, { mode: 0o700 });
-      const output = await fs.open(dest, flags);
-      try {
-        // Pin both directories across pauses. If a name is replaced while
-        // paused, child operations cannot follow it to another folder.
-        const from = `/proc/self/fd/${input.fd}`, to = `/proc/self/fd/${output.fd}`;
-        for (const name of await fs.readdir(from))
-          await this.copyMeasured(path.join(from, name), path.join(to, name), advance, control);
-        await output.chmod(info.mode);
-      } catch (error) {
-        if (error instanceof OperationCanceled) {
-          const created = await output.stat({ bigint: true });
-          const current = await fs.lstat(dest, { bigint: true }).catch(() => null);
-          if (current && current.dev === created.dev && current.ino === created.ino)
-            await fs.rmdir(dest).catch(() => {}); // Nonempty folders contain completed work.
-        }
-        throw error;
-      } finally {
-        await output.close();
-      }
-    } finally {
-      await input.close();
-    }
-  }
-  private async copyFileMeasured(source: string, dest: string, advance: (bytes: number) => void, control?: OperationControl) {
-    const input = await fs.open(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-    try {
-      const stat = await input.stat();
-      if (!stat.isFile()) throw new FileError("The source changed during copying.");
-      const output = await fs.open(dest, "wx", stat.mode);
-      try {
-        // Creation itself can leave an empty partial file if the next I/O fails.
-        advance(0);
-        const buffer = Buffer.allocUnsafe(256 * 1024);
-        let written = 0;
-        while (true) {
-          if (control && control.state !== "active") {
-            const before = await output.stat({ bigint: true });
-            try {
-              await control.checkpoint();
-            } catch (error) {
-              // Leave replaced or edited output for inspection. Never remove
-              // a folder recursively: its already completed children stay put.
-              const current = await fs.lstat(dest, { bigint: true }).catch(() => null);
-              if (error instanceof OperationCanceled && current && current.dev === before.dev &&
-                  current.ino === before.ino && current.ctimeNs === before.ctimeNs &&
-                  current.size === BigInt(written)) await fs.unlink(dest).catch(() => {});
-              throw error;
-            }
-            const after = await fs.lstat(dest, { bigint: true });
-            if (after.dev !== before.dev || after.ino !== before.ino || after.ctimeNs !== before.ctimeNs)
-              throw new FileError("The output changed while copying was paused.");
-          }
-          const { bytesRead } = await input.read(buffer, 0, buffer.length, null);
-          if (!bytesRead) break;
-          let offset = 0;
-          while (offset < bytesRead) {
-            const { bytesWritten } = await output.write(buffer, offset, bytesRead - offset, null);
-            if (!bytesWritten) throw new FileError("The destination stopped accepting data.");
-            offset += bytesWritten;
-            written += bytesWritten;
-            advance(bytesWritten);
-          }
-        }
-        await output.chmod(stat.mode);
-      } finally {
-        await output.close();
-      }
-    } finally {
-      await input.close();
-    }
+    return this.exclusive(
+      () => transferItems(this, paths, parent, mode, report, control, interactive),
+      control,
+    );
   }
   async trash(paths: string[]): Promise<OperationResult> {
     return this.exclusive(async () => {

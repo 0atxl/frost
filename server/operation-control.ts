@@ -1,4 +1,5 @@
-import { OperationCanceled, type ControlAction, type ControlState } from "../shared/progress.js";
+import { randomUUID } from "node:crypto";
+import { OperationCanceled, type ConflictAnswer, type TransferConflict, type ControlAction, type ControlState } from "../shared/progress.js";
 
 /** Pause only takes effect when the worker reaches a safe boundary. */
 export class OperationControl {
@@ -7,12 +8,37 @@ export class OperationControl {
   private wake?: () => void;
   private waiting?: Promise<void>;
   workerCommand?: (action: ControlAction) => void;
+  conflict?: TransferConflict;
+  private answer?: (answer: ConflictAnswer) => void;
+  completed?: (source: string) => void;
+
+  async askConflict(source: string, destination: string) {
+    await this.checkpoint();
+    if (this.cancellation.signal.aborted) throw new OperationCanceled();
+    this.conflict = { id: randomUUID(), source, destination };
+    try {
+      return await new Promise<ConflictAnswer>((resolve) => { this.answer = resolve; });
+    } finally {
+      this.answer = undefined;
+      this.conflict = undefined;
+    }
+  }
+
+  answerConflict(id: string, answer: ConflictAnswer) {
+    if (this.conflict?.id !== id || !this.answer) return false;
+    this.answer(answer);
+    this.answer = undefined;
+    return true;
+  }
 
   command(action: ControlAction) {
     if (this.state === "canceling") return;
     if (action === "pause" && this.state !== "active") return;
     this.state = action === "cancel" ? "canceling" : action === "pause" ? "pausing" : "active";
-    if (action === "cancel") this.cancellation.abort();
+    if (action === "cancel") {
+      this.cancellation.abort();
+      this.answer?.({ choice: "cancel", applyToRemaining: false });
+    }
     this.workerCommand?.(action);
     if (action !== "pause") {
       this.wake?.();

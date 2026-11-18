@@ -77,20 +77,21 @@ export class Operations {
         const acknowledged = (item.pending === "pause" && (control === "pausing" || control === "paused")) ||
           (item.pending === "resume" && control === "active") || (item.pending === "cancel" && control === "canceling");
         const pending = acknowledged ? undefined : item.pending;
-        if (item.kind === "move" || progress.phase !== "running" || control !== "active") {
+        if ((item.kind === "move" && progress.transferStep !== "copying") || progress.phase !== "running" || control !== "active" || progress.conflict) {
           return { ...item, progress, pending, samples: [] };
         }
-        const samples = [...item.samples.filter((s) => s.at >= measuredAt - 2000),
+        const sameSource = item.progress.source === progress.source;
+        const samples = [...(sameSource ? item.samples.filter((s) => s.at >= measuredAt - 2000) : []),
           { at: measuredAt, bytes: progress.processedBytes }];
         const first = samples[0];
         const elapsed = (measuredAt - first.at) / 1000;
-        const speed = elapsed > 0 ? Math.max(0, progress.processedBytes - first.bytes) / elapsed : item.speed;
+        const speed = elapsed > 0 ? Math.max(0, progress.processedBytes - first.bytes) / elapsed : 0;
         const time = measuredAt / 1000;
         return {
           ...item, progress, pending, speed, samples,
           points: elapsed > 0
             ? [...item.points.filter((point) => point.time >= time - 20), { time, value: speed }].slice(-90)
-            : item.points,
+            : sameSource ? item.points : [],
         };
       });
     };
@@ -104,7 +105,7 @@ export class Operations {
         const status = result?.canceled ? "canceled" : result?.completed.length ? "partial" : "error";
         this.update(id, (old) => ({
           ...old, revealed: true, pending: undefined, status,
-          message, errors, completed: result?.completed ?? [], partialPaths: result?.partialPaths ?? [],
+          message, errors, completed: result?.completed.length ? result.completed : old.completed, partialPaths: result?.partialPaths ?? [],
         }));
         if (status === "canceled" && !errors.length && !result?.partialPaths?.length)
           this.later(() => this.dismiss(id), 5000);
@@ -120,6 +121,7 @@ export class Operations {
     };
     return {
       onProgress,
+      onCompleted: (source: string) => this.update(id, (item) => ({ ...item, completed: [...item.completed, source] })),
       finish,
       fail: (error: unknown) => error instanceof OperationCanceled ?
         finish("Canceled", { completed: [], errors: [], canceled: true }) :

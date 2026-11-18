@@ -1,12 +1,18 @@
 import { randomUUID } from "node:crypto";
 import type { ServerResponse } from "node:http";
-import { OperationCanceled, type ControlAction, type OperationEvent, type OperationProgress, type ProgressListener } from "../shared/progress.js";
+import { OperationCanceled, type ConflictAnswer, type ControlAction, type OperationEvent, type OperationProgress, type ProgressListener } from "../shared/progress.js";
 import type { AppLock } from "./auth.js";
 import { errorMessage, FileError } from "./filesystem.js";
 import { OperationControl } from "./operation-control.js";
 
 export class OperationJobs {
   private jobs = new Map<string, { owner: string; control: OperationControl }>();
+
+  answer(id: string, owner: string, conflict: string, answer: ConflictAnswer) {
+    const job = this.jobs.get(id);
+    if (!job || job.owner !== owner || !job.control.answerConflict(conflict, answer))
+      throw new FileError("This conflict is no longer waiting for an answer.", 409);
+  }
 
   command(id: string, owner: string, action: ControlAction) {
     const job = this.jobs.get(id);
@@ -17,7 +23,9 @@ export class OperationJobs {
   async stream<T>(
     res: ServerResponse, lock: AppLock, cookie: string,
     run: (report: ProgressListener, control: OperationControl) => Promise<T>,
+    interactiveTransfer = false,
   ) {
+    if (res.destroyed) return;
     const jobId = randomUUID();
     const control = new OperationControl();
     this.jobs.set(jobId, { owner: cookie, control });
@@ -33,7 +41,7 @@ export class OperationJobs {
     };
     const sample = () => {
       if (!res.writableNeedDrain) send({
-        type: "progress", progress: { ...latest, jobId, control: control.state },
+        type: "progress", progress: { ...latest, jobId, control: control.state, conflict: control.conflict },
         measuredAt: performance.timeOrigin + performance.now(),
       });
     };
@@ -41,13 +49,14 @@ export class OperationJobs {
     const stop = () => {
       // An unattended pause must not hold the filesystem queue forever.
       this.jobs.delete(jobId);
-      if (control.state === "paused" || control.state === "pausing") control.command("cancel");
+      if (interactiveTransfer || control.state === "paused" || control.state === "pausing") control.command("cancel");
       clearInterval(timer);
       lock.streams.delete(stop);
       res.destroy();
     };
     lock.streams.set(stop, cookie);
     res.once("close", stop);
+    if (interactiveTransfer) control.completed = (source) => send({ type: "completed", source });
     try {
       sample();
       const result = await run((progress) => { latest = progress; }, control);
