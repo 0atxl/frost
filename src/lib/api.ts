@@ -230,6 +230,8 @@ export const api = {
     post<{ ok: boolean }>("/api/collections", { action: "delete", id }),
   removeCollectionReference: (id: string, path: string) =>
     post<{ ok: boolean }>("/api/collections", { action: "remove", id, path }),
+  setCollectionLabel: (id: string, path: string, label: string, present: boolean) =>
+    post<{ labels: string[] }>("/api/collections", { action: present ? "add-label" : "remove-label", id, path, label }),
   async addToCollection(id: string, sources: string[]): Promise<CollectionAddOutcome> {
     const result: CollectionAddOutcome = { added: 0, errors: [] };
     const encoder = new TextEncoder();

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { FolderOpen, FolderPlus, LoaderCircle, RefreshCw, ScanEye, Trash2, X } from "lucide-react";
-import type { CollectionAddOutcome, CollectionReference, CollectionSummary } from "../../shared/collections";
+import { FolderOpen, FolderPlus, LoaderCircle, RefreshCw, ScanEye, Tag, Trash2, X } from "lucide-react";
+import { MAX_COLLECTION_LABEL_LENGTH, type CollectionAddOutcome, type CollectionReference, type CollectionSummary } from "../../shared/collections";
 import type { FileEntry } from "../../shared/types";
 import { api } from "../lib/api";
 import type { Catalog, Details } from "../lib/use-collections";
@@ -13,10 +13,16 @@ import { Tip } from "./ui/tooltip";
 
 export function CollectionsPane({
   catalog, current, details, select, refresh, create, deleteCollection, removed, preview, reveal,
+  references, labelFilter, labelOptions, setLabelFilter, labelsChanged,
 }: {
   catalog: Catalog;
   current?: CollectionSummary;
   details?: Details;
+  references?: CollectionReference[];
+  labelFilter: string;
+  labelOptions: string[];
+  setLabelFilter: (label: string) => void;
+  labelsChanged: (path: string, labels: string[]) => void;
   select: (id: string) => void;
   refresh: () => void;
   create: () => void;
@@ -26,7 +32,12 @@ export function CollectionsPane({
   reveal: (path: string, name: string) => void;
 }) {
   const pane = useRef<HTMLElement>(null);
+  const labelButton = useRef<HTMLButtonElement>(null);
+  const [labelTarget, setLabelTarget] = useState<{ id: string; path: string }>();
   const [removing, setRemoving] = useState<string | null>(null);
+  const labeledItem = labelTarget && labelTarget.id === current?.id
+    ? details?.data?.references.find((item) => item.path === labelTarget.path)
+    : undefined;
   const error = catalog.error || details?.error;
   const loading = catalog.loading || (!!current && (!details || details.loading));
   useEffect(() => {
@@ -55,6 +66,12 @@ export function CollectionsPane({
             {catalog.items.map(({ id, name }) => <option key={id} value={id}>{name}</option>)}
           </select>
         )}
+        {current && (
+          <select aria-label="Filter by label" value={labelFilter} onChange={(event) => setLabelFilter(event.target.value)} disabled={!labelOptions.length}>
+            <option value="">All labels</option>
+            {labelOptions.map((label) => <option key={label} value={label}>{label}</option>)}
+          </select>
+        )}
         <Button size="sm" variant="outline" onClick={create}>
           <FolderPlus size={14} /> New collection
         </Button>
@@ -75,15 +92,17 @@ export function CollectionsPane({
       {loading && !details?.data && (
         <div className="collections-message" role="status"><LoaderCircle className="spin" size={14} /> Loading collections</div>
       )}
-      {!loading && !error && !details?.data?.references.length && (
+      {details?.data && labelFilter && !references?.length ? (
+        <div className="collections-message" role="status">No files labeled “{labelFilter}”.</div>
+      ) : !loading && !error && !references?.length && (
         <div className="collections-message">
           {current ? "Select files in a folder and choose Add to collection." : "Create a collection to group files from different folders."}
         </div>
       )}
-      {!!details?.data?.references.length && (
+      {current && !!references?.length && (
         <div className="file-scroll collection-items">
           <ul>
-            {details.data.references.map((item) => {
+            {references.map((item) => {
               const file = item.status === "available" ? item.file : undefined;
               return (
                 <li className="collection-item" key={item.path}>
@@ -95,6 +114,11 @@ export function CollectionsPane({
                   <div className="collection-item-info">
                     <strong>{item.name}</strong>
                     <span className="collection-path">{item.path}</span>
+                    {!!item.labels.length && (
+                      <ul className="collection-labels" aria-label="Labels">
+                        {item.labels.map((label) => <li className="collection-label" key={label}>{label}</li>)}
+                      </ul>
+                    )}
                     {item.status === "pending" && <span className="collection-path">Checking source…</span>}
                     {item.status === "missing" && <span className="collection-unavailable">Missing</span>}
                     {item.status === "inaccessible" && <span className="collection-unavailable">Inaccessible</span>}
@@ -115,6 +139,14 @@ export function CollectionsPane({
                         </Tip>
                       </>
                     )}
+                    <Tip label="Edit labels">
+                      <Button size="icon" aria-label={`Edit labels for ${item.name}`} onClick={(event) => {
+                        labelButton.current = event.currentTarget;
+                        setLabelTarget({ id: current.id, path: item.path });
+                      }}>
+                        <Tag />
+                      </Button>
+                    </Tip>
                     <Tip label="Remove reference">
                       <Button size="icon" aria-label={`Remove reference to ${item.name}`} disabled={!!removing} onClick={() => void remove(item)}>
                         {removing === item.path ? <LoaderCircle className="spin" /> : <X />}
@@ -127,7 +159,79 @@ export function CollectionsPane({
           </ul>
         </div>
       )}
+      {current && labeledItem && (
+        <CollectionLabelsDialog
+          collection={current.id}
+          item={labeledItem}
+          labelsChanged={labelsChanged}
+          close={() => setLabelTarget(undefined)}
+          restoreFocus={(event) => {
+            event.preventDefault();
+            const target = labelButton.current?.isConnected ? labelButton.current : pane.current;
+            target?.focus({ preventScroll: true });
+          }}
+        />
+      )}
     </section>
+  );
+}
+
+function CollectionLabelsDialog({ collection, item, labelsChanged, close, restoreFocus }: {
+  collection: string;
+  item: CollectionReference;
+  labelsChanged: (path: string, labels: string[]) => void;
+  close: () => void;
+  restoreFocus: (event: Event) => void;
+}) {
+  const [name, setName] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+
+  async function setLabel(label: string, present: boolean) {
+    if (busy || !label.trim()) return;
+    setBusy(true);
+    setError("");
+    try {
+      const result = await api.setCollectionLabel(collection, item.path, label, present);
+      labelsChanged(item.path, result.labels);
+      if (present) setName("");
+    } catch (error) {
+      setError((error as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open && !busy) close(); }}>
+      <DialogContent showCloseButton={false} onCloseAutoFocus={restoreFocus}>
+        <DialogTitle>Edit labels</DialogTitle>
+        <DialogDescription>{item.name}</DialogDescription>
+        <form onSubmit={(event) => { event.preventDefault(); void setLabel(name, true); }}>
+          <label className="dialog-field">
+            Label name
+            <input value={name} maxLength={MAX_COLLECTION_LABEL_LENGTH} readOnly={busy} onChange={(event) => setName(event.target.value)} />
+          </label>
+          {!!item.labels.length && (
+            <ul className="collection-labels" aria-label="Assigned labels">
+              {item.labels.map((label) => (
+                <li className="collection-label" key={label}>
+                  <span>{label}</span>
+                  <Button size="icon" type="button" aria-label={`Remove label ${label}`} disabled={busy} onClick={() => void setLabel(label, false)}>
+                    <X />
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+          {error && <p className="form-error" role="alert">{error}</p>}
+          <div className="dialog-actions">
+            <Button type="button" variant="outline" disabled={busy} onClick={close}>Done</Button>
+            <Button type="submit" disabled={busy || !name.trim()}>Add label</Button>
+          </div>
+        </form>
+      </DialogContent>
+    </Dialog>
   );
 }
 

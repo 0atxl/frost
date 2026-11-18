@@ -1,5 +1,7 @@
 import type { FileEntry, OperationResult } from "./types.js";
 
+export const MAX_COLLECTION_LABEL_LENGTH = 100;
+
 export interface CollectionSummary {
   id: string;
   name: string;
@@ -10,7 +12,7 @@ export type CollectionMetadata =
   | { status: "available"; file: FileEntry }
   | { status: "missing" | "inaccessible" | "unchecked" };
 
-export type CollectionReference = { path: string; name: string } & (
+export type CollectionReference = { path: string; name: string; labels: string[] } & (
   CollectionMetadata | { status: "pending" }
 );
 

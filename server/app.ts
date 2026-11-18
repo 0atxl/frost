@@ -487,6 +487,12 @@ export async function createApp(options: AppOptions) {
               case "delete":
                 json(res, await collections.delete(string(data.id), authorize));
                 return;
+              case "add-label":
+              case "remove-label":
+                json(res, await collections.setLabel(
+                  string(data.id), string(data.path), string(data.label), data.action === "add-label", authorize,
+                ));
+                return;
               default:
                 throw new FileError("Choose a collection action.");
             }

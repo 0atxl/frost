@@ -4,7 +4,7 @@ import { once } from "node:events";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import type { CollectionAddResult, CollectionDetail, CollectionEvent, CollectionMetadata } from "../shared/collections.js";
+import { MAX_COLLECTION_LABEL_LENGTH, type CollectionAddResult, type CollectionDetail, type CollectionEvent, type CollectionMetadata } from "../shared/collections.js";
 import { FileError, type FileSystem, errorMessage, isRemoteFileSystem, mapLimit, readMounts, within } from "./filesystem.js";
 
 const SOURCE_WORKERS_PER_VIEW = 3;
@@ -21,12 +21,32 @@ interface StoredCollection {
   paths: string[];
 }
 
+interface StoredCatalog {
+  version: 2;
+  collections: StoredCollection[];
+  labels: Record<string, string[]>;
+}
+
+function isStoredPath(source: unknown): source is string {
+  return typeof source === "string" && path.isAbsolute(source) && !source.includes("\0");
+}
+
 function isStoredCollection(input: unknown): input is StoredCollection {
   if (!input || typeof input !== "object") return false;
   const record = input as Partial<StoredCollection>;
   return typeof record.id === "string" && typeof record.name === "string" &&
-    Array.isArray(record.paths) && record.paths.every((source) =>
-      typeof source === "string" && path.isAbsolute(source) && !source.includes("\0"));
+    Array.isArray(record.paths) && record.paths.every(isStoredPath);
+}
+
+function isLabelName(name: unknown): name is string {
+  return typeof name === "string" && !!name && name === name.trim() &&
+    name.length <= MAX_COLLECTION_LABEL_LENGTH && !/[\x00-\x1f\x7f]/.test(name);
+}
+
+function isStoredLabels(value: unknown): value is StoredCatalog["labels"] {
+  return !!value && typeof value === "object" && !Array.isArray(value) &&
+    Object.entries(value).every(([source, names]) =>
+      isStoredPath(source) && Array.isArray(names) && names.every(isLabelName));
 }
 
 function summarize({ id, name, paths }: StoredCollection) {
@@ -48,34 +68,37 @@ export class Collections {
     this.catalog = path.join(files.dataDir, "collections.json");
   }
 
-  private async read(): Promise<StoredCollection[]> {
+  private async read(): Promise<StoredCatalog> {
     let raw: string;
     try {
       raw = await fs.readFile(this.catalog, "utf8");
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { version: 2, collections: [], labels: {} };
       throw error;
     }
     try {
       const data = JSON.parse(raw);
-      if (data?.version === 1 && Array.isArray(data.collections) &&
-          data.collections.every(isStoredCollection)) return data.collections;
+      if (Array.isArray(data?.collections) && data.collections.every(isStoredCollection)) {
+        if (data.version === 1) return { version: 2, collections: data.collections, labels: {} };
+        if (data.version === 2 && isStoredLabels(data.labels))
+          return { version: 2, collections: data.collections, labels: data.labels };
+      }
     } catch {
       // Preserve an unreadable catalog so it can be recovered.
     }
     throw new FileError("Frost could not read the saved collections.", 500);
   }
 
-  private change<T>(authorize: () => void, update: (collections: StoredCollection[]) => T) {
+  private change<T>(authorize: () => void, update: (catalog: StoredCatalog) => T) {
     const write = this.writes.then(async () => {
       authorize();
-      const collections = await this.read();
-      const result = update(collections);
+      const catalog = await this.read();
+      const result = update(catalog);
       const temporary = `${this.catalog}.${randomUUID()}.tmp`;
       const handle = await fs.open(temporary, "wx", 0o600);
       try {
         try {
-          await handle.writeFile(JSON.stringify({ version: 1, collections }));
+          await handle.writeFile(JSON.stringify(catalog));
           await handle.sync();
         } finally {
           await handle.close();
@@ -97,14 +120,20 @@ export class Collections {
   }
 
   async list() {
-    return (await this.read()).map(summarize);
+    return (await this.read()).collections.map(summarize);
   }
 
   async detail(id: string): Promise<CollectionDetail> {
-    const collection = find(await this.read(), id);
+    const { collections, labels } = await this.read();
+    const collection = find(collections, id);
     return {
       ...summarize(collection),
-      references: collection.paths.map((source) => ({ path: source, name: path.basename(source), status: "pending" })),
+      references: collection.paths.map((source) => ({
+        path: source,
+        name: path.basename(source),
+        labels: labels[source] ?? [],
+        status: "pending",
+      })),
     };
   }
 
@@ -200,7 +229,7 @@ export class Collections {
     const name = input.trim();
     if (!name || name.length > 100 || /[\x00-\x1f\x7f]/.test(name))
       throw new FileError("Enter a collection name of 1 to 100 characters.");
-    return this.change(authorize, (collections) => {
+    return this.change(authorize, ({ collections }) => {
       if (collections.some((item) => item.name.toLowerCase() === name.toLowerCase()))
         throw new FileError("A collection with that name already exists.", 409);
       const collection = { id: randomUUID(), name, paths: [] };
@@ -211,7 +240,7 @@ export class Collections {
 
   async add(id: string, inputs: string[], authorize: () => void): Promise<CollectionAddResult> {
     authorize();
-    find(await this.read(), id);
+    find((await this.read()).collections, id);
     type Checked = { source: string } | { error: CollectionAddResult["errors"][number] };
     const checked = await mapLimit(inputs, 8, async (input): Promise<Checked> => {
       try {
@@ -223,7 +252,7 @@ export class Collections {
         return { error: { path: input, message: errorMessage(error) } };
       }
     });
-    return this.change(authorize, (collections) => {
+    return this.change(authorize, ({ collections }) => {
       const collection = find(collections, id);
       const members = new Set(collection.paths);
       const errors: CollectionAddResult["errors"] = [];
@@ -238,7 +267,7 @@ export class Collections {
   }
 
   remove(id: string, source: string, authorize: () => void) {
-    return this.change(authorize, (collections) => {
+    return this.change(authorize, ({ collections }) => {
       const collection = find(collections, id);
       collection.paths = collection.paths.filter((saved) => saved !== source);
       return { ok: true };
@@ -246,10 +275,34 @@ export class Collections {
   }
 
   delete(id: string, authorize: () => void) {
-    return this.change(authorize, (collections) => {
+    return this.change(authorize, ({ collections }) => {
       const collection = find(collections, id);
       collections.splice(collections.indexOf(collection), 1);
       return { ok: true };
+    });
+  }
+
+  setLabel(id: string, source: string, input: string, present: boolean, authorize: () => void) {
+    const name = input.trim();
+    if (!isLabelName(name))
+      throw new FileError(`Enter a label of 1 to ${MAX_COLLECTION_LABEL_LENGTH} characters.`);
+    const key = name.toLowerCase();
+    return this.change(authorize, ({ collections, labels }) => {
+      const collection = find(collections, id);
+      if (!collection.paths.includes(source))
+        throw new FileError("This file reference is no longer in the collection.", 404);
+      const current = labels[source] ?? [];
+      if (present) {
+        if (current.some((label) => label.toLowerCase() === key)) return { labels: current };
+        const existing = Object.values(labels).flat().find((label) => label.toLowerCase() === key);
+        const updated = [...current, existing ?? name];
+        labels[source] = updated;
+        return { labels: updated };
+      }
+      const updated = current.filter((label) => label.toLowerCase() !== key);
+      if (updated.length) labels[source] = updated;
+      else delete labels[source];
+      return { labels: updated };
     });
   }
 }

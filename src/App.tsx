@@ -567,7 +567,7 @@ export function App({
     () => browsingFiles ? listing?.entries.filter((file) => selected.has(file.path)) || [] : [],
     [browsingFiles, listing, selected],
   );
-  const collectionReferences = collections.details?.data?.references;
+  const collectionReferences = collections.visibleReferences;
   const quickViewFiles = useMemo(() => showCollections
     ? collectionReferences?.flatMap((item) => item.status === "available" ? [item.file] : []) ?? []
     : visible.filter((file) => file.kind !== "folder"), [showCollections, collectionReferences, visible]);
@@ -1798,6 +1798,11 @@ export function App({
                 catalog={collections.catalog}
                 current={collections.current}
                 details={collections.details}
+                references={collectionReferences}
+                labelFilter={collections.labelFilter}
+                labelOptions={collections.labelOptions}
+                setLabelFilter={collections.setLabelFilter}
+                labelsChanged={collections.labelsChanged}
                 select={collections.select}
                 refresh={collections.refresh}
                 create={() => setCollectionAction({ type: "create" })}
@@ -2048,7 +2053,9 @@ export function App({
               ) : showTrash ? (
                 `${trash.length} items`
               ) : showCollections ? (
-                collectionCount === undefined ? "" : `${collectionCount} ${collectionCount === 1 ? "reference" : "references"}`
+                collectionCount === undefined ? "" : collections.labelFilter && collectionReferences
+                  ? `${collectionReferences.length} of ${collectionCount} references`
+                  : `${collectionCount} ${collectionCount === 1 ? "reference" : "references"}`
               ) : selected.size ? (
                 `${selected.size} of ${visible.length.toLocaleString()} selected`
               ) : (

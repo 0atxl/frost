@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CollectionDetail, CollectionEvent, CollectionMetadata, CollectionSummary } from "../../shared/collections";
 import { api } from "./api";
 
@@ -19,18 +19,37 @@ export function useCollections(enabled: boolean, showing: boolean, fileRevision:
   const [catalog, setCatalog] = useState<Catalog>({ items: [], loading: true });
   const [details, setDetails] = useState<Details>();
   const [choice, setChoice] = useState("");
+  const [filter, setFilter] = useState<{ id: string; label: string }>();
   const [revision, setRevision] = useState(0);
-  const detailsRequest = useRef<AbortController>(null);
+  const detailsRequest = useRef<{ controller: AbortController; receivedDetail: boolean }>(null);
   const refresh = useCallback(() => {
-    detailsRequest.current?.abort();
+    detailsRequest.current?.controller.abort();
     setRevision((value) => value + 1);
   }, []);
   const current = catalog.items.find((item) => item.id === choice) ?? catalog.items[0];
   const id = current?.id;
+  const currentDetails = details?.id === id ? details : undefined;
+  const references = currentDetails?.data?.references;
+  const labelFilter = filter?.id === id ? filter?.label ?? "" : "";
+  const labelOptions = useMemo(() => {
+    const names = new Set(references?.flatMap((item) => item.labels));
+    if (labelFilter) names.add(labelFilter);
+    return [...names].sort((a, b) => a.localeCompare(b));
+  }, [references, labelFilter]);
+  const visibleReferences = useMemo(() => labelFilter
+    ? references?.filter((item) => item.labels.includes(labelFilter))
+    : references, [references, labelFilter]);
 
   function select(next: string) {
-    if (next !== id) detailsRequest.current?.abort();
+    if (next !== id) {
+      detailsRequest.current?.controller.abort();
+      setFilter(undefined);
+    }
     setChoice(next);
+  }
+
+  function setLabelFilter(label: string) {
+    setFilter(id && label ? { id, label } : undefined);
   }
 
   useEffect(() => {
@@ -53,7 +72,8 @@ export function useCollections(enabled: boolean, showing: boolean, fileRevision:
     if (!showing || !id) return;
     const collectionId = id;
     const controller = new AbortController();
-    detailsRequest.current = controller;
+    const request = { controller, receivedDetail: false };
+    detailsRequest.current = request;
     setDetails((state) => ({ id: collectionId, data: state?.id === collectionId ? state.data : undefined, loading: true }));
     function update(events: CollectionEvent[]) {
       const metadata = new Map<string, CollectionMetadata>();
@@ -62,6 +82,7 @@ export function useCollections(enabled: boolean, showing: boolean, fileRevision:
         if (event.type === "detail") detail = event.detail;
         else metadata.set(event.path, event.metadata);
       }
+      if (detail) request.receivedDetail = true;
       setDetails((state) => {
         if (controller.signal.aborted || state?.id !== collectionId) return state;
         let data = state.data;
@@ -69,13 +90,16 @@ export function useCollections(enabled: boolean, showing: boolean, fileRevision:
           const previous = new Map(data?.references.map((item) => [item.path, item]));
           data = {
             ...detail,
-            references: detail.references.map((item) => previous.get(item.path) ?? item),
+            references: detail.references.map((item) => {
+              const last = previous.get(item.path);
+              return last ? { ...last, labels: item.labels } : item;
+            }),
           };
         }
         if (!data || !metadata.size) return { ...state, data };
         const references = data.references.map((item) => {
           const result = metadata.get(item.path);
-          return result ? { path: item.path, name: item.name, ...result } : item;
+          return result ? { path: item.path, name: item.name, labels: item.labels, ...result } : item;
         });
         return { ...state, data: { ...data, references } };
       });
@@ -122,5 +146,18 @@ export function useCollections(enabled: boolean, showing: boolean, fileRevision:
     });
   }
 
-  return { catalog, current, details: details?.id === id ? details : undefined, select, refresh, created, deleted, removed };
+  function labelsChanged(source: string, labels: string[]) {
+    // A pending catalog snapshot may predate the write. Metadata updates carry no labels.
+    if (detailsRequest.current && !detailsRequest.current.receivedDetail) refresh();
+    setDetails((state) => {
+      if (!state?.data) return state;
+      const references = state.data.references.map((item) => item.path === source ? { ...item, labels } : item);
+      return { ...state, data: { ...state.data, references } };
+    });
+  }
+
+  return {
+    catalog, current, details: currentDetails, select, refresh, created, deleted, removed,
+    labelFilter, labelOptions, setLabelFilter, visibleReferences, labelsChanged,
+  };
 }
