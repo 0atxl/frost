@@ -398,7 +398,7 @@ class TransferBatch {
 }
 
 async function transferItem(files: FileSystem, batch: TransferBatch, input: string, source: Entry,
-  node: Pinned, to: Pinned) {
+  node: Pinned, to: Pinned): Promise<"moved" | "copied" | false> {
   const { mode, result, control, progress, publish } = batch;
   // If the conflicting destination is the source entry itself, renaming it
   // would consume the very item Keep Both promised to keep.
@@ -432,7 +432,7 @@ async function transferItem(files: FileSystem, batch: TransferBatch, input: stri
           await control?.checkpoint();
           if (node.stat.isDirectory()) await checkMounts(node.location);
         } while (control && control.state !== "active");
-        if (await batch.move(source, dest, node)) return true;
+        if (await batch.move(source, dest, node)) return "moved";
         rename = false;
       }
       if (!tree) {
@@ -454,7 +454,7 @@ async function transferItem(files: FileSystem, batch: TransferBatch, input: stri
         await copy.remove(source, dest, tree);
       }
       if (inPlace) (result.copiedInPlace ??= []).push(input);
-      return true;
+      return moving ? "moved" : "copied";
     } catch (error) {
       if (copy.temporaryLeft) (result.partialPaths ??= []).push(copy.temporaryLeft);
       if (error instanceof NameConflict) {
@@ -489,7 +489,7 @@ async function transferItem(files: FileSystem, batch: TransferBatch, input: stri
 }
 
 export async function transferItems(files: FileSystem, paths: string[], parent: string, mode: "copy" | "move",
-  report?: ProgressListener, control?: OperationControl, interactive = false): Promise<OperationResult> {
+  report?: ProgressListener, control?: OperationControl, interactive = false, filesOnly = false): Promise<OperationResult> {
   const batch = new TransferBatch(mode, paths.length, control, report, interactive);
   try {
     const directory = await files.resolve(parent);
@@ -506,11 +506,15 @@ export async function transferItems(files: FileSystem, paths: string[], parent: 
             totalBytes: null, source, destination: directory });
           const completed = await withFolder(path.dirname(source), (from) => {
             const entry = { parent: from, name: path.basename(source) };
-            return withEntry(entry, (node) => transferItem(files, batch, input, entry, node, to));
+            return withEntry(entry, (node) => {
+              if (filesOnly && !node.stat.isFile() && !node.stat.isSymbolicLink())
+                throw new FileError("This shelf path no longer refers to a file.");
+              return transferItem(files, batch, input, entry, node, to);
+            });
           });
           if (completed) {
             batch.result.completed.push(input);
-            control?.completed?.(input);
+            control?.completed?.(input, completed === "moved");
             batch.publish({ completedItems: batch.result.completed.length });
           }
         } catch (error) {

@@ -10,7 +10,7 @@ export class OperationControl {
   workerCommand?: (action: ControlAction) => void;
   conflict?: TransferConflict;
   private answer?: (answer: ConflictAnswer) => void;
-  completed?: (source: string) => void;
+  completed?: (source: string, moved: boolean) => void;
 
   async askConflict(source: string, destination: string) {
     await this.checkpoint();

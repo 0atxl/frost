@@ -56,7 +56,7 @@ export class OperationJobs {
     };
     lock.streams.set(stop, cookie);
     res.once("close", stop);
-    if (interactiveTransfer) control.completed = (source) => send({ type: "completed", source });
+    if (interactiveTransfer) control.completed = (source, moved) => send({ type: "completed", source, moved });
     try {
       sample();
       const result = await run((progress) => { latest = progress; }, control);

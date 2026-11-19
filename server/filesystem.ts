@@ -479,9 +479,10 @@ export class FileSystem {
     report?: ProgressListener,
     control?: OperationControl,
     interactive = false,
+    filesOnly = false,
   ): Promise<OperationResult> {
     return this.exclusive(
-      () => transferItems(this, paths, parent, mode, report, control, interactive),
+      () => transferItems(this, paths, parent, mode, report, control, interactive, filesOnly),
       control,
     );
   }

@@ -35,6 +35,6 @@ export type ProgressListener = (progress: OperationProgress) => void;
 export type OperationEvent<T> =
   | { type: "progress"; progress: OperationProgress; measuredAt: number }
   | { type: "result"; result: T }
-  | { type: "completed"; source: string }
+  | { type: "completed"; source: string; moved?: boolean }
   | { type: "canceled" }
   | { type: "error"; error: string };

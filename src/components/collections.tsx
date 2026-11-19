@@ -317,7 +317,7 @@ function CollectionLabelsDialog({ collection, item, labelsChanged, close, restor
 
 export type CollectionAction =
   | { type: "create" }
-  | { type: "add"; paths: string[] }
+  | { type: "add" | "save-shelf"; paths: string[] }
   | { type: "delete"; collection: CollectionSummary };
 
 export function CollectionDialog({ action, catalog, refresh, close, created, deleted, added }: {
@@ -334,23 +334,39 @@ export function CollectionDialog({ action, catalog, refresh, close, created, del
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [outcome, setOutcome] = useState<CollectionAddOutcome>();
+  const request = useRef<AbortController>(null);
+  useEffect(() => () => request.current?.abort(), []);
   const interruption = outcome?.interruption;
   const failures = outcome?.errors ?? [];
   const finishedWithErrors = failures.length > 0 && !interruption;
   const selecting = action.type === "add";
+  const savingShelf = action.type === "save-shelf";
   const deleting = action.type === "delete";
-  const destination = choice ?? catalog.items[0]?.id ?? "";
+  const destination = choice ?? (selecting ? catalog.items[0]?.id ?? "" : "");
   const missingDestination = selecting && !!destination && !catalog.items.some((item) => item.id === destination);
-  const needsName = action.type === "create" || (selecting && !destination);
+  const needsName = action.type === "create" || ((selecting || savingShelf) && !destination);
   const waiting = selecting && !catalog.items.length && catalog.loading;
   const catalogError = selecting ? catalog.error : undefined;
-  const count = selecting ? action.paths.length : 0;
-  const title = deleting ? "Delete collection?" : selecting ? "Add to collection" : "New collection";
+  const count = selecting || savingShelf ? action.paths.length : 0;
+  const title = {
+    "save-shelf": "Save as collection", add: "Add to collection", create: "New collection", delete: "Delete collection?",
+  }[action.type];
+  const submitLabel = {
+    "save-shelf": "Save collection", add: needsName ? "Create and add" : "Add files",
+    create: "Create collection", delete: "Delete collection",
+  }[action.type];
   const disabled = busy || waiting || !!catalogError || missingDestination || (needsName && !name.trim());
+  const issues = [...failures];
+  if (interruption) {
+    for (const path of interruption.unconfirmed) issues.push({ path, message: "Save unconfirmed" });
+    for (const path of interruption.notSubmitted) issues.push({ path, message: "Never submitted" });
+  }
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (disabled || finishedWithErrors) return;
+    if (disabled || finishedWithErrors || request.current) return;
+    const controller = new AbortController();
+    request.current = controller;
     setError("");
     setBusy(true);
     try {
@@ -360,20 +376,26 @@ export function CollectionDialog({ action, catalog, refresh, close, created, del
       } else {
         let id = destination;
         if (needsName) {
-          const collection = await api.createCollection(name);
+          const collection = await api.createCollection(name, controller.signal);
+          if (controller.signal.aborted) return;
           id = collection.id;
           setChoice(id);
           created(collection);
         }
-        if (action.type === "add") {
+        if (action.type === "add" || action.type === "save-shelf") {
           setChoice(id);
-          const result = await api.addToCollection(id, action.paths);
+          const paths = interruption ? issues.map((item) => item.path) : action.paths;
+          const result = await api.addToCollection(id, paths, controller.signal);
+          if (controller.signal.aborted) return;
+          result.added += outcome?.added ?? 0;
           added(id);
           if (result.interruption || result.errors.length) {
             setOutcome(result);
             return;
           }
-          if (result.added)
+          if (savingShelf)
+            toast.success(`Saved ${count} ${count === 1 ? "file" : "files"} to “${name.trim()}”`);
+          else if (result.added)
             toast.success(`${result.added} ${result.added === 1 ? "file" : "files"} added to collection`);
           else
             toast("The selected files are already in this collection");
@@ -381,10 +403,12 @@ export function CollectionDialog({ action, catalog, refresh, close, created, del
       }
       close();
     } catch (error) {
+      if (controller.signal.aborted) return;
       setError((error as Error).message);
       if (selecting) refresh();
     } finally {
-      setBusy(false);
+      request.current = null;
+      if (!controller.signal.aborted) setBusy(false);
     }
   }
 
@@ -394,6 +418,7 @@ export function CollectionDialog({ action, catalog, refresh, close, created, del
         <DialogTitle>{title}</DialogTitle>
         <DialogDescription>
           {deleting ? `Delete “${action.collection.name}” and its saved references.`
+            : savingShelf ? `Save ${count} shelf ${count === 1 ? "file" : "files"} in a new manual collection.`
             : selecting ? `Save ${count} ${count === 1 ? "file reference" : "file references"}.`
               : "Choose a name for your collection."}
         </DialogDescription>
@@ -421,22 +446,23 @@ export function CollectionDialog({ action, catalog, refresh, close, created, del
           {error && <p className="form-error" role="alert">{error}</p>}
           {outcome && (
             <p className="collection-dialog-status" role="status">
-              {outcome.added} confirmed {outcome.added === 1 ? "addition" : "additions"}.
+              {savingShelf ? `${count - issues.length} of ${count} confirmed in “${name.trim()}”.`
+                : `${outcome.added} confirmed ${outcome.added === 1 ? "addition" : "additions"}.`}
             </p>
           )}
           {interruption && (
             <div className="form-error" role="alert">
               <p>{interruption.message}</p>
               <p>
-                Frost could not confirm the request for {interruption.unconfirmed} {interruption.unconfirmed === 1 ? "file" : "files"}.
-                {" "}{interruption.notSubmitted} {interruption.notSubmitted === 1 ? "file was" : "files were"} never submitted.
+                Frost could not confirm the request for {interruption.unconfirmed.length} {interruption.unconfirmed.length === 1 ? "file" : "files"}.
+                {" "}{interruption.notSubmitted.length} {interruption.notSubmitted.length === 1 ? "file was" : "files were"} never submitted.
               </p>
               {missingDestination && <p>The collection is unavailable.</p>}
             </div>
           )}
-          {!!failures.length && (
-            <ul className="collection-errors" tabIndex={0} aria-label="Files that could not be added">
-              {failures.map(({ path, message }) => <li key={path}><strong>{path}</strong><span>{message}</span></li>)}
+          {!!issues.length && (
+            <ul className="collection-errors" tabIndex={0} aria-label="Files with incomplete or unconfirmed saves">
+              {issues.map(({ path, message }) => <li key={path}><strong>{path}</strong><span>{message}</span></li>)}
             </ul>
           )}
           <div className="dialog-actions">
@@ -446,7 +472,7 @@ export function CollectionDialog({ action, catalog, refresh, close, created, del
             {!finishedWithErrors && (
               <Button type="submit" variant={deleting ? "danger" : "default"} disabled={disabled}>
                 {busy && <LoaderCircle size={14} className="spin" />}
-                {deleting ? "Delete collection" : interruption ? "Retry add" : selecting ? needsName ? "Create and add" : "Add files" : "Create collection"}
+                {interruption ? "Retry add" : submitLabel}
               </Button>
             )}
           </div>

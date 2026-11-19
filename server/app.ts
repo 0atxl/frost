@@ -17,12 +17,15 @@ import { DesktopFiles, desktop } from "./desktop.js";
 import { findFiles } from "./find.js";
 import { runArchive } from "./archives.js";
 import { OperationJobs } from "./progress.js";
+import type { OperationControl } from "./operation-control.js";
+import type { ProgressListener } from "../shared/progress.js";
 import { SpaceUsage } from "./space-usage.js";
 import { FolderWatches } from "./folder-watch.js";
 import { deleteFiles } from "./deletion.js";
 import { Collections } from "./collections.js";
 import type { CollectionEvent, CollectionFilterEvent } from "../shared/collections.js";
 import type { DeletionTarget, Session } from "../shared/types.js";
+import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS } from "../shared/request-limits.js";
 
 export interface AppOptions {
   root: string;
@@ -45,7 +48,7 @@ async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 64 * 1024)
+    if (size > MAX_JSON_BODY_BYTES)
       throw new FileError("Too many items in one request.", 413);
     chunks.push(Buffer.from(chunk));
   }
@@ -67,7 +70,7 @@ function paths(value: unknown): string[] {
   if (
     !Array.isArray(value) ||
     !value.length ||
-    value.length > 500 ||
+    value.length > MAX_OPERATION_PATHS ||
     value.some((v) => typeof v !== "string")
   )
     throw new FileError("Select between 1 and 500 items.");
@@ -615,22 +618,14 @@ export async function createApp(options: AppOptions) {
             if (data.mode !== "copy" && data.mode !== "move")
               throw new FileError("Choose copy or move.");
             const inputs = paths(data.paths), destination = string(data.destination), mode = data.mode;
+            const interactive = data.progress === true && data.conflicts === true;
+            const transfer = (report?: ProgressListener, control?: OperationControl) =>
+              files.transfer(inputs, destination, mode, report, control, interactive, data.filesOnly === true);
             if (data.progress === true) {
-              const interactive = data.conflicts === true;
-              await operationJobs.stream(res, lock, cookie, (report, control) =>
-                files.transfer(inputs, destination, mode, report, control, interactive),
-                interactive,
-              );
-              return;
+              await operationJobs.stream(res, lock, cookie, transfer, interactive);
+            } else {
+              json(res, await transfer());
             }
-            json(
-              res,
-              await files.transfer(
-                inputs,
-                destination,
-                mode,
-              ),
-            );
             return;
           }
           if (url.pathname === "/api/trash") {

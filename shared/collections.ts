@@ -69,5 +69,5 @@ export interface CollectionAddResult {
 }
 
 export interface CollectionAddOutcome extends CollectionAddResult {
-  interruption?: { message: string; unconfirmed: number; notSubmitted: number };
+  interruption?: { message: string; unconfirmed: string[]; notSubmitted: string[] };
 }

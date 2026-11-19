@@ -96,7 +96,7 @@ export function OperationActivity({ operations, floating = false, theme, home }:
   const percent = percentage(item);
   const source = item.progress.source || item.sources[0];
   const destination = item.progress.destination || item.destination;
-  const sourceDir = parent(item.sources[0]);
+  const sourceDir = parent(item.kind === "compress" ? item.sources[0] : source);
   const destDir = destination === item.destination ? destination : parent(destination);
   const filename = item.sources.length > 1 && (item.kind === "compress" || !item.progress.source)
     ? `${item.sources.length} items` : basename(source);
@@ -162,7 +162,7 @@ export function OperationActivity({ operations, floating = false, theme, home }:
       </div>
       <div className="operation-measurements">
         <span>{!showBytes
-          ? `${item.completed.length || item.progress.completedItems || 0} of ${item.sources.length} items moved`
+          ? `${item.completed.length || item.progress.completedItems || 0} of ${item.sources.length} items completed`
           : `${work(item)}${item.progress.totalBytes !== null ? ` of ${formatSize(item.progress.totalBytes)}` : ""}`}</span>
         {showBytes && live && control === "active" && item.samples.length >= 2 &&
           <span>{formatSize(Math.round(item.speed))}/s</span>}

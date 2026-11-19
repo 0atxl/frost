@@ -18,6 +18,7 @@ import type {
   CollectionFilterSettings, CollectionSummary, SavedCollectionFilter,
 } from "../../shared/collections";
 import type { FolderWatchEvent } from "../../shared/folder-watch";
+import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS } from "../../shared/request-limits";
 export type OnProgress = (progress: OperationProgress, measuredAt: number) => void;
 let token = "";
 async function responseFor(url: string, options?: RequestInit) {
@@ -45,8 +46,8 @@ async function responseFor(url: string, options?: RequestInit) {
 async function request<T>(url: string, options?: RequestInit): Promise<T> {
   return (await responseFor(url, options)).json();
 }
-function post<T>(url: string, data: unknown) {
-  return request<T>(url, { method: "POST", body: JSON.stringify(data) });
+function post<T>(url: string, data: unknown, signal?: AbortSignal) {
+  return request<T>(url, { method: "POST", body: JSON.stringify(data), signal });
 }
 async function streamCollection<T>(query: Record<string, string>, signal: AbortSignal, update: (events: T[]) => void) {
   const response = await responseFor(`/api/collections?${new URLSearchParams(query)}`, { signal });
@@ -70,12 +71,27 @@ async function streamCollection<T>(query: Record<string, string>, signal: AbortS
     reader.releaseLock();
   }
 }
+function progressBody(data: Record<string, unknown>) {
+  return JSON.stringify({ ...data, progress: true });
+}
+
+function transferData(paths: string[], destination: string, mode: "copy" | "move", conflicts: boolean, filesOnly: boolean) {
+  return { paths, destination, mode, conflicts, filesOnly: filesOnly || undefined };
+}
+
+export function shelfTransferTooLarge(paths: string[], destination: string) {
+  if (paths.length > MAX_OPERATION_PATHS) return true;
+  // Copy and move have the same encoded length.
+  const body = progressBody(transferData(paths, destination, "copy", true, true));
+  return new TextEncoder().encode(body).length > MAX_JSON_BODY_BYTES;
+}
+
 async function operation<T>(url: string, data: Record<string, unknown>, onProgress?: OnProgress,
-  signal?: AbortSignal, onCompleted?: (source: string) => void): Promise<T> {
+  signal?: AbortSignal, onCompleted?: (source: string, moved?: boolean) => void): Promise<T> {
   if (!onProgress) return post<T>(url, data);
   const response = await responseFor(url, {
     method: "POST",
-    body: JSON.stringify({ ...data, progress: true }),
+    body: progressBody(data),
     signal,
   });
   const reader = response.body?.getReader();
@@ -98,7 +114,7 @@ async function operation<T>(url: string, data: Record<string, unknown>, onProgre
         if (!line) continue;
         const event: OperationEvent<T> = JSON.parse(line);
         if (event.type === "progress") onProgress(event.progress, event.measuredAt);
-        else if (event.type === "completed") onCompleted?.(event.source);
+        else if (event.type === "completed") onCompleted?.(event.source, event.moved);
         else if (event.type === "result") return event.result;
         else if (event.type === "canceled") throw new OperationCanceled();
         else throw new Error(event.error);
@@ -235,29 +251,29 @@ export const api = {
     post<SavedCollectionFilter>("/api/collections", { ...settings, action: id ? "edit-filter" : "create-filter", id }),
   deleteCollectionFilter: (id: string) =>
     post<{ ok: boolean }>("/api/collections", { action: "delete-filter", id }),
-  createCollection: (name: string) =>
-    post<CollectionSummary>("/api/collections", { action: "create", name }),
+  createCollection: (name: string, signal?: AbortSignal) =>
+    post<CollectionSummary>("/api/collections", { action: "create", name }, signal),
   deleteCollection: (id: string) =>
     post<{ ok: boolean }>("/api/collections", { action: "delete", id }),
   removeCollectionReference: (id: string, path: string) =>
     post<{ ok: boolean }>("/api/collections", { action: "remove", id, path }),
   setCollectionLabel: (id: string, path: string, label: string, present: boolean) =>
     post<{ labels: string[] }>("/api/collections", { action: present ? "add-label" : "remove-label", id, path, label }),
-  async addToCollection(id: string, sources: string[]): Promise<CollectionAddOutcome> {
+  async addToCollection(id: string, sources: string[], signal?: AbortSignal): Promise<CollectionAddOutcome> {
     const result: CollectionAddOutcome = { added: 0, errors: [] };
     const encoder = new TextEncoder();
     let batch: string[] = [];
     let bytes = 0;
-    async function submit(notSubmitted: number) {
+    async function submit(nextIndex: number) {
       try {
-        const saved = await post<CollectionAddResult>("/api/collections", { action: "add", id, paths: batch });
+        const saved = await post<CollectionAddResult>("/api/collections", { action: "add", id, paths: batch }, signal);
         result.added += saved.added;
         result.errors.push(...saved.errors);
         batch = [];
         bytes = 0;
         return true;
       } catch (error) {
-        result.interruption = { message: (error as Error).message, unconfirmed: batch.length, notSubmitted };
+        result.interruption = { message: (error as Error).message, unconfirmed: batch, notSubmitted: sources.slice(nextIndex) };
         return false;
       }
     }
@@ -265,12 +281,12 @@ export const api = {
       const source = sources[index];
       const size = encoder.encode(JSON.stringify(source)).length + 1;
       if (batch.length && (batch.length === 500 || bytes + size > 60 * 1024)) {
-        if (!await submit(sources.length - index)) return result;
+        if (!await submit(index)) return result;
       }
       batch.push(source);
       bytes += size;
     }
-    if (batch.length) await submit(0);
+    if (batch.length) await submit(sources.length);
     return result;
   },
   mkdir: (parent: string, name: string) =>
@@ -282,8 +298,8 @@ export const api = {
   extract: (path: string, onProgress?: OnProgress) =>
     operation<Pick<FileEntry, "name" | "path">>("/api/extract", { path }, onProgress),
   transfer: (paths: string[], destination: string, mode: "copy" | "move", onProgress?: OnProgress,
-    signal?: AbortSignal, onCompleted?: (source: string) => void) =>
-    operation<OperationResult>("/api/transfer", { paths, destination, mode, conflicts: !!onProgress },
+    signal?: AbortSignal, onCompleted?: (source: string, moved?: boolean) => void, filesOnly = false) =>
+    operation<OperationResult>("/api/transfer", transferData(paths, destination, mode, !!onProgress, filesOnly),
       onProgress, signal, onCompleted),
   async deleteSelection(targets: DeletionTarget[], permanent: boolean) {
     const route = permanent ? "/api/delete" : "/api/trash";

@@ -40,6 +40,7 @@ import {
   CircleAlert,
   Info,
   Clipboard,
+  Layers,
   Eye,
   LayoutGrid,
   List,
@@ -65,6 +66,7 @@ export type FileAction =
   | "move"
   | "copy-path"
   | "add-to-collection"
+  | "add-to-shelf"
   | "compress"
   | "extract"
   | "pin"
@@ -96,6 +98,7 @@ const actions: {
   { id: "move", label: "Move to…", icon: MoveRight },
   { id: "copy-path", label: "Copy path", icon: Link2 },
   { id: "add-to-collection", label: "Add to collection…", icon: BookmarkPlus },
+  { id: "add-to-shelf", label: "Add to shelf", icon: Layers },
   { id: "trash", label: "Move to Trash", icon: Trash2, shortcut: "Del" },
 ];
 export function fileActionsFor(
@@ -137,7 +140,7 @@ export function fileActionDisabled(
 ) {
   if (action === "space-usage")
     return files.some((file) => !file.accessible || file.isSymlink);
-  if (action === "add-to-collection")
+  if (action === "add-to-collection" || action === "add-to-shelf")
     return !files.some((file) => file.kind !== "folder");
   if (busy && ["rename", "copy", "cut", "move", "trash", "compress", "extract"].includes(action))
     return true;

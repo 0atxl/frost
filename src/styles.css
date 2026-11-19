@@ -687,6 +687,25 @@
     flex-shrink: 0;
     font-variant-numeric: tabular-nums;
   }
+  .shelf-trigger {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    gap: 5px;
+    height: 22px;
+    margin-left: auto;
+    padding: 0 6px;
+    border-radius: 4px;
+    font-variant-numeric: tabular-nums;
+  }
+  .operation-status + .shelf-trigger {
+    margin-left: 0;
+  }
+  .shelf-trigger:hover,
+  .shelf-trigger[data-state="open"] {
+    background: var(--hover);
+    color: var(--text);
+  }
   .preview-aside {
     display: flex;
     flex-direction: column;
@@ -1273,6 +1292,48 @@
     justify-content: flex-end;
     gap: 6px;
     margin-top: 20px;
+  }
+  .file-shelf {
+    width: 480px;
+  }
+  .shelf-tools,
+  .file-shelf .dialog-actions {
+    display: flex;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .shelf-tools:not(:empty) {
+    margin-top: 12px;
+  }
+  .shelf-files {
+    max-height: 40dvh;
+    overflow: auto;
+    margin: 12px 0;
+    padding: 0;
+    border-block: 1px solid var(--line);
+  }
+  .shelf-files li {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 0;
+    font-size: 13px;
+  }
+  .shelf-files li + li {
+    border-top: 1px solid var(--line);
+  }
+  .shelf-files li > div {
+    display: grid;
+    gap: 2px;
+    overflow-wrap: anywhere;
+  }
+  .shelf-files li span {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .shelf-destination {
+    overflow-wrap: anywhere;
   }
   .deletion-errors,
   .collection-errors {

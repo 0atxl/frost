@@ -57,7 +57,7 @@ import type {
   Session,
   TrashEntry,
 } from "../shared/types";
-import { api } from "./lib/api";
+import { api, shelfTransferTooLarge } from "./lib/api";
 import {
   cn,
   formatDate,
@@ -94,6 +94,7 @@ import { useSpaceUsage } from "./lib/use-space-usage";
 import { useFolderRefresh } from "./lib/use-folder-refresh";
 import { useCollections } from "./lib/use-collections";
 import { CollectionDialog, CollectionsPane, type CollectionAction } from "./components/collections";
+import { FileShelf, type ShelfEntry } from "./components/file-shelf";
 import type { UsageItem } from "../shared/space-usage";
 
 interface Pin {
@@ -218,8 +219,15 @@ export function App({
     [trashLoading, setTrashLoading] = useState(false),
     [trashError, setTrashError] = useState("");
   const [showCollections, setShowCollections] = useState(false);
+  const [shelf, setShelf] = useState(() => new Map<string, ShelfEntry>());
+  const [shelfOpen, setShelfOpen] = useState(false);
   const [collectionAction, setCollectionAction] = useState<CollectionAction | null>(null);
   const browsingFiles = !showTrash && !showCollections && !analyzing;
+  const shelfDestination = browsingFiles && listing && !listing.readOnly ? listing.path : undefined;
+  const shelfTooLarge = useMemo(
+    () => shelfTransferTooLarge([...shelf.keys()], shelfDestination ?? ""),
+    [shelf, shelfDestination],
+  );
   const collections = useCollections(
     !!session && (showCollections || collectionAction?.type === "add"),
     showCollections,
@@ -672,6 +680,22 @@ export function App({
   function handleAction(action: FileAction, files = selectedFiles) {
     if (!browsingFiles || !files.length || fileActionDisabled(action, files, listing?.readOnly, !!busy))
       return;
+    if (action === "add-to-shelf") {
+      const additions = files.filter((file) => file.kind !== "folder" && !shelf.has(file.path));
+      if (!additions.length) {
+        toast("Already on the shelf");
+        return;
+      }
+      setShelf((current) => {
+        const next = new Map(current);
+        for (const { name, path, kind } of additions) {
+          if (!next.has(path)) next.set(path, { name, path, kind });
+        }
+        return next;
+      });
+      toast.success(`Added ${additions.length} ${additions.length === 1 ? "file" : "files"} to the shelf`);
+      return;
+    }
     if (action === "add-to-collection") {
       setCollectionAction({ type: "add", paths: files.filter((file) => file.kind !== "folder").map((file) => file.path) });
       return;
@@ -847,29 +871,41 @@ export function App({
       usage.rescan(targets.map(({ path }) => path));
     }
   }
-  async function transfer(files: FileEntry[], destination: string, mode: "copy" | "move") {
+  async function transfer(paths: string[], destination: string, mode: "copy" | "move", origin: "browser" | "shelf" = "browser") {
     if (transferRequest.current) return;
     const request = new AbortController();
     transferRequest.current = request;
-    const paths = files.map((file) => file.path);
     const activity = operations.start(mode, paths, destination);
-    const cutId = mode === "move" && clipboard?.mode === "move" ? clipboard.id : undefined;
-    const removeFromCut = (completed: string[]) => {
+    const cutId = origin === "browser" && mode === "move" && clipboard?.mode === "move" ? clipboard.id : undefined;
+    const confirm = (completed: string[], moved: string[]) => {
+      if (origin === "shelf" && moved.length) {
+        setShelf((current) => {
+          const next = new Map(current);
+          for (const path of moved) {
+            // A reference removed and re-added during the transfer belongs to the new batch.
+            if (current.get(path) === shelf.get(path)) next.delete(path);
+          }
+          return next.size === current.size ? current : next;
+        });
+      }
       if (!cutId || !completed.length) return;
-      const moved = new Set(completed);
+      const done = new Set(completed);
       setClipboard((old) => {
         if (old?.id !== cutId) return old;
-        const remaining = old.files.filter((file) => !moved.has(file.path));
+        const remaining = old.files.filter((file) => !done.has(file.path));
         return remaining.length ? { ...old, files: remaining } : null;
       });
     };
     setBusy(mode === "copy" ? "Copying files" : "Moving files");
     try {
-      const result = await api.transfer(paths, destination, mode, activity.onProgress, request.signal, (source) => {
+      const result = await api.transfer(paths, destination, mode, activity.onProgress, request.signal, (source, moved) => {
         activity.onCompleted(source);
-        removeFromCut([source]);
-      });
-      removeFromCut(result.completed);
+        if (mode === "move") confirm([source], moved ? [source] : []);
+      }, origin === "shelf");
+      if (mode === "move") {
+        const copies = new Set(result.copiedInPlace);
+        confirm(result.completed, result.completed.filter((source) => !copies.has(source)));
+      }
       const verb = mode === "copy" ? "copied" : "moved";
       const inPlace = result.copiedInPlace?.length ?? 0;
       const counts = [`${result.completed.length - inPlace} ${verb}`];
@@ -890,7 +926,7 @@ export function App({
   }
   async function paste() {
     if (!browsingFiles || !clipboard || busy || !listing || listing.readOnly) return;
-    await transfer(clipboard.files, currentPath, clipboard.mode);
+    await transfer(clipboard.files.map((file) => file.path), currentPath, clipboard.mode);
   }
   async function submitEdit(event: FormEvent) {
     event.preventDefault();
@@ -898,7 +934,7 @@ export function App({
     const dialog = editDialog;
     if (dialog.type === "move") {
       setEditDialog(null);
-      await transfer(dialog.files, dialog.value.trim(), "move");
+      await transfer(dialog.files.map((file) => file.path), dialog.value.trim(), "move");
       return;
     }
     setBusy("Saving changes");
@@ -937,6 +973,7 @@ export function App({
     const key = (event: globalThis.KeyboardEvent) => {
       if (
         editDialog ||
+        shelfOpen ||
         collectionAction ||
         deletion ||
         purgeItems ||
@@ -948,6 +985,7 @@ export function App({
         return;
       const target = event.target;
       if (!(target instanceof HTMLElement) || target.closest('[role="menu"],.operation-details,.transfer-conflict')) return;
+      if (event.code === "Space" && target.closest(".shelf-trigger")) return;
       const input = target.isContentEditable || target.closest("input,textarea,select,[role='textbox']");
       if (analyzing) {
         if (event.key === "Escape" && !input) returnToFiles();
@@ -2062,6 +2100,31 @@ export function App({
               )}
             </span>
             <OperationStatus operations={operations} inspector={preview && browsingFiles} />
+            <FileShelf
+              entries={shelf}
+              open={shelfOpen}
+              setOpen={setShelfOpen}
+              destination={shelfDestination}
+              busy={!!busy}
+              transferTooLarge={shelfTooLarge}
+              canAdd={selectedFiles.some((file) => file.kind !== "folder")}
+              add={() => handleAction("add-to-shelf")}
+              remove={(path) => setShelf((current) => {
+                const next = new Map(current);
+                next.delete(path);
+                return next;
+              })}
+              clear={() => setShelf(new Map())}
+              transfer={(mode) => {
+                if (!shelfDestination || busy || !shelf.size || shelfTooLarge) return;
+                setShelfOpen(false);
+                void transfer([...shelf.keys()], shelfDestination, mode, "shelf");
+              }}
+              save={() => {
+                setShelfOpen(false);
+                setCollectionAction({ type: "save-shelf", paths: [...shelf.keys()] });
+              }}
+            />
             <span className="status-count" aria-live="polite">
               {usage.view ? <UsageStatus view={usage.view} /> : busy && !["Copying files", "Moving files", "Creating ZIP", "Extracting archive"].includes(busy) ? (
                 <>
@@ -2088,7 +2151,10 @@ export function App({
           action={collectionAction}
           catalog={collections.catalog}
           refresh={collections.refresh}
-          close={() => setCollectionAction(null)}
+          close={() => {
+            setCollectionAction(null);
+            if (collectionAction.type === "save-shelf") setShelfOpen(true);
+          }}
           created={collections.created}
           deleted={collections.deleted}
           added={(id) => { collections.select(id); collections.refresh(); }}
