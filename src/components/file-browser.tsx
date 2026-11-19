@@ -216,7 +216,7 @@ interface Props {
   onNew: () => void;
   onClearFilter: () => void;
   onClearSelection: () => void;
-  onPaste: () => void;
+  onPasteFiles: () => void;
   canPaste: boolean;
   hidden: boolean;
   onToggleHidden: () => void;
@@ -349,7 +349,7 @@ function FileBrowserContents({
   onNew,
   onClearFilter,
   onClearSelection,
-  onPaste,
+  onPasteFiles,
   canPaste,
   hidden,
   onToggleHidden,
@@ -946,11 +946,10 @@ function FileBrowserContents({
               <Context.Item
                 className="menu-item"
                 disabled={busy || readOnly || !canPaste}
-                onSelect={onPaste}
+                onSelect={onPasteFiles}
               >
                 <Clipboard size={15} />
-                <span>Paste</span>
-                <span className="menu-key">Ctrl V</span>
+                <span>Paste Frost files</span>
               </Context.Item>
               <Context.Item
                 className="menu-item"

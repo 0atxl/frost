@@ -18,21 +18,23 @@ import type {
   CollectionFilterSettings, CollectionSummary, SavedCollectionFilter,
 } from "../../shared/collections";
 import type { FolderWatchEvent } from "../../shared/folder-watch";
-import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS } from "../../shared/request-limits";
+import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS, MAX_SCREENSHOT_BYTES } from "../../shared/request-limits";
 export type OnProgress = (progress: OperationProgress, measuredAt: number) => void;
 let token = "";
 async function responseFor(url: string, options?: RequestInit) {
+  const requestToken = token;
   const response = await fetch(url, {
     credentials: "same-origin",
     ...options,
     headers: {
       "Content-Type": "application/json",
-      "X-Frost-Token": token,
+      "X-Frost-Token": requestToken,
       ...options?.headers,
     },
   });
   if (!response.ok) {
-    if (response.status === 401 && !url.startsWith("/api/auth/")) {
+    if (response.status === 401 && requestToken === token &&
+        !options?.signal?.aborted && !url.startsWith("/api/auth/")) {
       token = "";
       window.dispatchEvent(new Event("frost:locked"));
     }
@@ -199,8 +201,12 @@ export const api = {
   answerConflict: (id: string, conflict: string, answer: ConflictAnswer) =>
     post<{ ok: boolean }>("/api/transfer-conflict", { id, conflict, ...answer }),
   lockStatus: () => request<LockStatus>("/api/auth/status"),
-  unlock: (key: string, setup = false) =>
-    post<LockStatus>("/api/auth/unlock", { key, setup }),
+  async unlock(key: string, setup = false) {
+    const status = await post<LockStatus>("/api/auth/unlock", { key, setup });
+    // Retire the old token before the newly unlocked app requests its session.
+    token = "";
+    return status;
+  },
   lock: () => post<{ ok: boolean }>("/api/auth/lock", {}),
   activity: () => post<{ ok: boolean }>("/api/auth/activity", {}),
   lockSettings: (idleMinutes: number) =>
@@ -291,6 +297,14 @@ export const api = {
   },
   mkdir: (parent: string, name: string) =>
     post<FileEntry>("/api/folders", { parent, name }),
+  async saveScreenshot(parent: string, png: Blob) {
+    if (png.size > MAX_SCREENSHOT_BYTES)
+      throw new Error("Screenshots must be 32 MiB or smaller.");
+    return request<Pick<FileEntry, "name" | "path">>(
+      `/api/screenshot?${new URLSearchParams({ parent })}`,
+      { method: "POST", headers: { "Content-Type": "image/png" }, body: png },
+    );
+  },
   rename: (path: string, name: string) =>
     post<FileEntry>("/api/rename", { path, name }),
   compress: (paths: string[], onProgress?: OnProgress) =>

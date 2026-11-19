@@ -542,3 +542,75 @@ export async function transferItems(files: FileSystem, paths: string[], parent: 
   }
   return batch.result;
 }
+
+async function writeNamedScreenshot(dest: Entry, png: Buffer) {
+  const target = location(dest);
+  const at = anchored(dest);
+  let handle: fs.FileHandle;
+  try {
+    handle = await fs.open(at, "wx", 0o600);
+  } catch (error) {
+    if (codeOf(error) === "EEXIST") throw new NameConflict();
+    throw error;
+  }
+  try {
+    await withHandle(handle, async (file) => {
+      await file.writeFile(png);
+      await checkBinding(dest.parent);
+      checkVersion(await file.stat(big), await fs.lstat(at, big), target);
+    });
+  } catch (error) {
+    // There is no conditional unlink by inode. The name may now belong to
+    // someone else, so leave it alone even if our write was incomplete.
+    throw new FileError(`Inspect the screenshot path at ${target}. ${errorMessage(error)}`);
+  }
+}
+
+async function publishScreenshot(files: FileSystem, parent: Pinned, authorize: () => void,
+  publish: (dest: Entry) => Promise<void>) {
+  for (let index = 1; ; index++) {
+    const name = index === 1 ? "Screenshot.png" : `Screenshot (${index}).png`;
+    const dest = { parent, name };
+    const target = location(dest);
+    if (target === files.dataDir) continue;
+    await checkBinding(parent);
+    authorize();
+    try {
+      await publish(dest);
+      return { name, path: target };
+    } catch (error) {
+      if (!(error instanceof NameConflict)) throw error;
+    }
+  }
+}
+
+export function saveScreenshot(files: FileSystem, parent: string, png: Buffer, authorize: () => void) {
+  return files.exclusive(async () => {
+    authorize();
+    const directory = await files.resolve(parent);
+    if (systemPath.test(directory) || !(await files.writable(directory)))
+      throw new FileError("Frost cannot write screenshots to this folder.", 403);
+    return withFolder(directory, async (dest) => {
+      await checkBinding(dest);
+      authorize();
+      // Linux O_TMPFILE stages on the destination mount without a name that
+      // cleanup could accidentally remove after another process replaces it.
+      let temporary: fs.FileHandle;
+      try {
+        temporary = await fs.open(fdPath(dest.handle), 0o20000000 | constants.O_DIRECTORY | constants.O_WRONLY, 0o600);
+      } catch (error) {
+        if (!["EOPNOTSUPP", "ENOTSUP", "EISDIR", "EINVAL", "ENOSYS"].includes(codeOf(error) ?? "")) throw error;
+        return publishScreenshot(files, dest, authorize, (entry) => writeNamedScreenshot(entry, png));
+      }
+      return withHandle(temporary, async (file) => {
+        await file.writeFile(png);
+        const renames = startRenames(file.fd);
+        try {
+          return await publishScreenshot(files, dest, authorize, renames.link);
+        } finally {
+          renames.close();
+        }
+      });
+    });
+  });
+}

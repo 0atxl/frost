@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -132,6 +133,11 @@ function withinFolder(folder: string, target: string) {
   return target === folder || target.startsWith(folder === "/" ? "/" : folder + "/");
 }
 
+function isEditable(target: EventTarget | null) {
+  return target instanceof HTMLElement &&
+    (target.isContentEditable || !!target.closest("input,textarea,select,[role='textbox']"));
+}
+
 export function App({
   onLock,
   idleMinutes,
@@ -242,7 +248,17 @@ export function App({
     pathRef = useRef<HTMLInputElement>(null),
     searchRef = useRef<HTMLInputElement>(null),
     lastSelected = useRef<string | null>(null),
-    pendingSelection = useRef<{ path: string; name: string; reveal?: boolean } | null>(null);
+    pendingSelection = useRef<{ path: string; name: string; reveal?: boolean; waitForEntry?: boolean } | null>(null);
+  const listedPath = listing?.path;
+  const browserView = useRef<{ directory: string } | null>(null);
+  useLayoutEffect(() => {
+    if (!browsingFiles || !listedPath) return;
+    browserView.current = { directory: listedPath };
+    return () => {
+      browserView.current = null;
+      if (pendingSelection.current?.waitForEntry) pendingSelection.current = null;
+    };
+  }, [path, browsingFiles, listedPath]);
   const currentPath = listing?.path || path;
   const toolbarPath = usage.view?.path ?? currentPath;
   const listHidden = hidden || revealedHiddenFolder === path || revealedHiddenFolder === currentPath;
@@ -324,8 +340,10 @@ export function App({
       }
     },
     onListing: (data, current) => {
-      const reveal = pendingSelection.current;
       const paths = new Set(data.entries.map((entry) => entry.path));
+      const pending = pendingSelection.current;
+      // A listing requested before the screenshot write may still arrive first.
+      const reveal = pending?.waitForEntry && !paths.has(pending.path) ? null : pending;
       setListing((previous) => current() ? data : previous);
       setLoading(false);
       setError("");
@@ -415,9 +433,13 @@ export function App({
     if (showTrash) void loadTrash();
   }, [showTrash, loadTrash, revision]);
   useEffect(() => {
-    changes.current = new BroadcastChannel("frost:files");
-    changes.current.onmessage = () => setRevision((value) => value + 1);
-    return () => changes.current?.close();
+    const channel = new BroadcastChannel("frost:files");
+    changes.current = channel;
+    channel.onmessage = () => setRevision((value) => value + 1);
+    return () => {
+      changes.current = null;
+      channel.close();
+    };
   }, []);
   useEffect(() => {
     if (!session) return;
@@ -924,9 +946,22 @@ export function App({
       }
     }
   }
-  async function paste() {
+  async function pasteFiles() {
     if (!browsingFiles || !clipboard || busy || !listing || listing.readOnly) return;
     await transfer(clipboard.files.map((file) => file.path), currentPath, clipboard.mode);
+  }
+  async function pasteScreenshot(png: File, destination: string) {
+    const view = browserView.current;
+    if (view?.directory !== destination) return;
+    try {
+      const file = await api.saveScreenshot(destination, png);
+      if (browserView.current === view)
+        pendingSelection.current = { ...file, reveal: true, waitForEntry: true };
+      if (browserView.current?.directory === destination) refresh();
+      else changes.current?.postMessage("changed");
+    } catch (error) {
+      if (changes.current) toast.error("Could not save screenshot", { description: (error as Error).message });
+    }
   }
   async function submitEdit(event: FormEvent) {
     event.preventDefault();
@@ -970,23 +1005,14 @@ export function App({
     }
   };
   useEffect(() => {
+    const blocked = editDialog || shelfOpen || collectionAction || deletion ||
+      purgeItems || shortcuts || findOpen || changeKey;
     const key = (event: globalThis.KeyboardEvent) => {
-      if (
-        editDialog ||
-        shelfOpen ||
-        collectionAction ||
-        deletion ||
-        purgeItems ||
-        shortcuts ||
-        findOpen ||
-        changeKey ||
-        event.defaultPrevented
-      )
-        return;
+      if (blocked || event.defaultPrevented) return;
       const target = event.target;
       if (!(target instanceof HTMLElement) || target.closest('[role="menu"],.operation-details,.transfer-conflict')) return;
       if (event.code === "Space" && target.closest(".shelf-trigger")) return;
-      const input = target.isContentEditable || target.closest("input,textarea,select,[role='textbox']");
+      const input = isEditable(target);
       if (analyzing) {
         if (event.key === "Escape" && !input) returnToFiles();
         if (event.key === "/" && !input) {
@@ -1047,10 +1073,6 @@ export function App({
         event.preventDefault();
         handleAction("cut");
       }
-      if (mod && event.key.toLowerCase() === "v" && clipboard) {
-        event.preventDefault();
-        void paste();
-      }
       if (event.code === "Space" && focusedFile) {
         event.preventDefault();
         if (!event.repeat) open(focusedFile);
@@ -1083,8 +1105,34 @@ export function App({
         requestAnimationFrame(() => searchRef.current?.focus());
       }
     };
+    const pasteFromClipboard = (event: ClipboardEvent) => {
+      if (blocked || quickLook || !browsingFiles || !listing || listing.readOnly || event.defaultPrevented)
+        return;
+      const { target, clipboardData } = event;
+      if (!clipboardData || isEditable(target) || isEditable(document.activeElement) ||
+          document.querySelector('[role="menu"],[role="dialog"],[role="alertdialog"]'))
+        return;
+      if (target instanceof Element && target.closest(".operation-details,.transfer-conflict")) return;
+
+      const item = Array.from(clipboardData.items).find(({ kind, type }) => kind === "file" && type === "image/png");
+      const png = item?.getAsFile() ?? Array.from(clipboardData.files).find(({ type }) => type === "image/png");
+      if (item || png || clipboardData.types.includes("image/png")) {
+        event.preventDefault();
+        if (png) void pasteScreenshot(png, listing.path);
+        else toast.error("Frost could not read the clipboard PNG.");
+        return;
+      }
+      if (clipboard && !busy) {
+        event.preventDefault();
+        void pasteFiles();
+      }
+    };
     window.addEventListener("keydown", key);
-    return () => window.removeEventListener("keydown", key);
+    window.addEventListener("paste", pasteFromClipboard);
+    return () => {
+      window.removeEventListener("keydown", key);
+      window.removeEventListener("paste", pasteFromClipboard);
+    };
   });
 
   if (bootError)
@@ -1493,16 +1541,12 @@ export function App({
                                 !listing ||
                                 listing.readOnly
                               }
-                              onSelect={() => void paste()}
+                              onSelect={() => void pasteFiles()}
                             >
                               <Clipboard size={15} />
                               <span>
-                                Paste
-                                {clipboard
-                                  ? ` ${clipboard.files.length} ${clipboard.files.length === 1 ? "item" : "items"}`
-                                  : ""}
+                                Paste Frost files{clipboard ? ` (${clipboard.files.length})` : ""}
                               </span>
-                              <span className="menu-key">Ctrl V</span>
                             </Dropdown.Item>
                             {selectedFiles.length > 0 && (
                               <Dropdown.Item
@@ -2005,7 +2049,7 @@ export function App({
                     revealPath={revealPath}
                     onRevealed={onRevealed}
                     readOnly={listing?.readOnly ?? true}
-                    onPaste={() => void paste()}
+                    onPasteFiles={() => void pasteFiles()}
                     canPaste={!!clipboard}
                     hidden={listHidden}
                     onToggleHidden={() => changeHidden(!listHidden)}

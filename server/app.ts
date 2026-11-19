@@ -25,7 +25,8 @@ import { deleteFiles } from "./deletion.js";
 import { Collections } from "./collections.js";
 import type { CollectionEvent, CollectionFilterEvent } from "../shared/collections.js";
 import type { DeletionTarget, Session } from "../shared/types.js";
-import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS } from "../shared/request-limits.js";
+import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS, MAX_SCREENSHOT_BYTES } from "../shared/request-limits.js";
+import { saveScreenshot } from "./transfer.js";
 
 export interface AppOptions {
   root: string;
@@ -61,6 +62,32 @@ async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
     throw new FileError("Invalid request.");
   }
 }
+const pngHeader = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+const pngEnd = Buffer.from("0000000049454e44ae426082", "hex");
+
+async function screenshotBody(req: IncomingMessage) {
+  if (req.headers["content-type"] !== "image/png")
+    throw new FileError("Paste a PNG image.", 415);
+  const tooLarge = new FileError("Screenshots must be 32 MiB or smaller.", 413);
+  if (Number(req.headers["content-length"]) > MAX_SCREENSHOT_BYTES)
+    throw tooLarge;
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+    size += chunk.length;
+    if (size > MAX_SCREENSHOT_BYTES) {
+      req.resume();
+      throw tooLarge;
+    }
+    chunks.push(chunk);
+  }
+  const png = Buffer.concat(chunks, size);
+  if (size <= 45 || !png.subarray(0, pngHeader.length).equals(pngHeader) ||
+      !png.subarray(-pngEnd.length).equals(pngEnd))
+    throw new FileError("The clipboard did not contain a valid PNG.");
+  return png;
+}
+
 function string(value: unknown): string {
   if (typeof value !== "string")
     throw new FileError("Missing file path or name.");
@@ -136,6 +163,7 @@ export async function createApp(options: AppOptions) {
   let searchJobs = 0;
   let listJobs = 0;
   let collectionJobs = 0;
+  let screenshotJobs = 0;
   const server = createServer(async (req, res) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
@@ -483,6 +511,19 @@ export async function createApp(options: AppOptions) {
           return;
         }
         if (req.method === "POST") {
+          if (url.pathname === "/api/screenshot") {
+            const parent = string(url.searchParams.get("parent"));
+            if (screenshotJobs >= 4)
+              throw new FileError("Other screenshots are still saving. Try again shortly.", 429);
+            screenshotJobs++;
+            try {
+              const png = await screenshotBody(req);
+              json(res, await saveScreenshot(files, parent, png, authorize), 201);
+            } finally {
+              screenshotJobs--;
+            }
+            return;
+          }
           const data = await body(req);
           if (url.pathname === "/api/collections") {
             switch (data.action) {
