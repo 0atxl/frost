@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import type { FileEntry } from "../../shared/types";
+import { extractionStem } from "../../shared/archives";
 import {
   Dialog,
   DialogContent,
@@ -61,7 +62,8 @@ export function QuickView({
         (maxHeight - 46) / measured.height,
       )
     : 1;
-  const document = !!line || ["text", "code", "pdf"].includes(file?.kind ?? "");
+  const archive = file && file.kind !== "folder" && extractionStem(file.name);
+  const document = !!line || !!archive || ["text", "code", "pdf"].includes(file?.kind ?? "");
   const width = Math.min(
     maxWidth,
     Math.max(

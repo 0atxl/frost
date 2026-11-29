@@ -3,10 +3,75 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import type { Writable } from "node:stream";
-import { extractionStem } from "../shared/archives.js";
+import { extractionStem, type ArchiveListing } from "../shared/archives.js";
 import { OperationCanceled, type ProgressListener } from "../shared/progress.js";
 import type { OperationControl } from "./operation-control.js";
 import { FileError, FileSystem } from "./filesystem.js";
+
+const workerPath = fileURLToPath(new URL("./archives.py", import.meta.url));
+
+export async function listArchive(files: FileSystem, input: string, signal: AbortSignal) {
+  const name = path.basename(input);
+  if (!extractionStem(name))
+    throw new FileError("Choose a ZIP, TAR.GZ, or TGZ file.");
+  signal.throwIfAborted();
+  const file = await files.regularFile(input);
+  signal.throwIfAborted();
+  return new Promise<ArchiveListing>((resolve, reject) => {
+    const child = spawn("/usr/bin/python3", ["-I", workerPath], { stdio: ["pipe", "pipe", "ignore"] });
+    let output = "";
+    let failure: Error | undefined;
+    const stop = (error: Error) => {
+      if (failure) return;
+      failure = error;
+      child.kill("SIGKILL");
+    };
+    const abort = () => stop(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    const timer = setTimeout(() => {
+      stop(new FileError("The archive preview exceeded the 5-second reading limit.", 408));
+    }, 5_000);
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      if (failure) return;
+      if (output.length + chunk.length > 1024 * 1024)
+        stop(new FileError("The archive preview response was too large.", 500));
+      else output += chunk;
+    });
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      failure ??= new FileError(
+        error.code === "ENOENT"
+          ? "Archive previews require /usr/bin/python3."
+          : "The archive preview helper could not start.",
+        500,
+      );
+    });
+    // Hold the concurrency slot until the process exits, including on abort.
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort);
+      if (failure) {
+        reject(failure);
+        return;
+      }
+      try {
+        if (code !== 0) throw new Error();
+        const reply = JSON.parse(output);
+        if (reply.error) reject(new FileError(reply.error, reply.status));
+        else resolve(reply.listing);
+      } catch {
+        reject(new FileError("The archive preview helper could not read this file.", 500));
+      }
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify({
+      operation: "preview",
+      parent: path.dirname(file),
+      name: path.basename(file),
+      zip: name.toLowerCase().endsWith(".zip"),
+    }));
+  });
+}
 
 export function runArchive(
   files: FileSystem,
@@ -49,7 +114,7 @@ export function runArchive(
     const name = await new Promise<string>((resolve, reject) => {
       const child = spawn(
         "/usr/bin/python3",
-        ["-I", fileURLToPath(new URL("./archives.py", import.meta.url))],
+        ["-I", workerPath],
         { stdio: ["pipe", "pipe", "pipe", "pipe"] },
       );
       const commands = child.stdio[3] as Writable;

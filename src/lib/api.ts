@@ -18,6 +18,7 @@ import type {
   CollectionFilterSettings, CollectionSummary, SavedCollectionFilter,
 } from "../../shared/collections";
 import type { FolderWatchEvent } from "../../shared/folder-watch";
+import type { ArchiveListing } from "../../shared/archives";
 import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS, MAX_SCREENSHOT_BYTES } from "../../shared/request-limits";
 export type OnProgress = (progress: OperationProgress, measuredAt: number) => void;
 let token = "";
@@ -247,6 +248,8 @@ export const api = {
     request<TextPreview>(`/api/text?${new URLSearchParams({ path })}`, {
       signal,
     }),
+  archivePreview: (path: string, signal: AbortSignal) =>
+    request<ArchiveListing>(`/api/archive-preview?${new URLSearchParams({ path })}`, { signal }),
   listCollections: (signal?: AbortSignal) =>
     request<CollectionCatalog>("/api/collections?catalog=1", { signal }),
   collection: (id: string, signal: AbortSignal, update: (events: CollectionEvent[]) => void) =>

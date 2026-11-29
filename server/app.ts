@@ -15,7 +15,7 @@ import { AppLock } from "./auth.js";
 import { Thumbnails } from "./thumbnails.js";
 import { DesktopFiles, desktop } from "./desktop.js";
 import { findFiles } from "./find.js";
-import { runArchive } from "./archives.js";
+import { listArchive, runArchive } from "./archives.js";
 import { OperationJobs } from "./progress.js";
 import type { OperationControl } from "./operation-control.js";
 import type { ProgressListener } from "../shared/progress.js";
@@ -164,6 +164,7 @@ export async function createApp(options: AppOptions) {
   let listJobs = 0;
   let collectionJobs = 0;
   let screenshotJobs = 0;
+  let archivePreviews = 0;
   const server = createServer(async (req, res) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("Referrer-Policy", "no-referrer");
@@ -357,6 +358,29 @@ export async function createApp(options: AppOptions) {
           const text = await files.text(input);
           if (!lock.get(cookie)) throw new FileError("Frost is locked.", 401);
           json(res, text);
+          return;
+        }
+        if (req.method === "GET" && url.pathname === "/api/archive-preview") {
+          if (res.destroyed) return;
+          if (archivePreviews >= 3)
+            throw new FileError("Other archive previews are still loading. Try again shortly.", 429);
+          const controller = new AbortController();
+          const stop = () => {
+            controller.abort();
+            if (!res.destroyed) res.destroy();
+          };
+          res.once("close", stop);
+          lock.streams.set(stop, cookie);
+          archivePreviews++;
+          try {
+            const listing = await listArchive(files, input, controller.signal);
+            authorize();
+            if (!res.destroyed) json(res, listing);
+          } finally {
+            archivePreviews--;
+            lock.streams.delete(stop);
+            res.off("close", stop);
+          }
           return;
         }
         if (req.method === "GET" && url.pathname === "/api/trash") {

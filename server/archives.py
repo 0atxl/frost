@@ -9,10 +9,12 @@ import re
 import resource
 import select
 import stat
+import struct
 import sys
 import tarfile
 import time
 import zipfile
+import zlib
 from contextlib import contextmanager
 
 
@@ -23,6 +25,11 @@ CHUNK = 256 * 1024
 DIR = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
 DOS_SPECIAL = 0x08 | 0x40 | 0x400  # Volume label, device, or reparse point.
 UNSAFE_TYPE = "Archives may contain only regular files and folders. Links and special files are not supported."
+PREVIEW_ROWS = 500
+PREVIEW_PATH_CHARS = 4096
+PREVIEW_OUTPUT_BYTES = 512 * 1024
+PREVIEW_ZIP_BYTES = 8 * 1024**2
+PREVIEW_TAR_BYTES = 64 * 1024**2
 
 
 class Canceled(Exception):
@@ -218,9 +225,12 @@ def copy_bytes(source, destination, size):
         raise ValueError("A file exceeds its declared size.")
 
 
-def regular_input(fd):
+def regular_input(fd, *, preview=False):
     info = os.fstat(fd)
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
+    if preview:
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("Only regular files can be read as archives.")
+    elif not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
         raise ValueError(UNSAFE_TYPE)
     # Reopen the inspected inode for reading, without a second path lookup.
     return open(f"/proc/self/fd/{fd}", "rb")
@@ -382,6 +392,193 @@ def extract_tar(source, extraction):
                 raise ValueError("Unexpected data at the end of the TAR archive.")
 
 
+class PreviewLimit(Exception):
+    pass
+
+
+class ArchiveListing:
+    def __init__(self):
+        self.members = []
+        self.partial = None
+        self.output_bytes = 0
+
+    def add(self, name, kind, size):
+        if len(self.members) == PREVIEW_ROWS:
+            raise PreviewLimit("Quick View shows up to 500 members.")
+        shortened = len(name) > PREVIEW_PATH_CHARS
+        if shortened:
+            name = name[:PREVIEW_PATH_CHARS - 1] + "…"
+        member = {"path": name, "kind": kind, "size": size if kind == "file" and 0 <= size < 2**53 else None}
+        self.output_bytes += len(json.dumps(member)) + 2  # Include the list separator.
+        if self.output_bytes > PREVIEW_OUTPUT_BYTES:
+            raise PreviewLimit("The member details exceeded the 512 KiB limit.")
+        if shortened:
+            self.partial = "Some paths were shortened to 4,096 characters."
+        self.members.append(member)
+
+
+def zip_preview_fields(record, raw_name, extra):
+    encoding = "utf-8" if record[zipfile._CD_FLAG_BITS] & 0x800 else "cp437"
+    name = raw_name.decode(encoding)
+    size = record[zipfile._CD_UNCOMPRESSED_SIZE]
+    position = 0
+    name_crc = None
+    # Read ZIP64 sizes and optional Unicode names without building ZipInfo
+    # objects or reading member data.
+    while position + 4 <= len(extra):
+        field, length = struct.unpack_from("<HH", extra, position)
+        position += 4
+        if position + length > len(extra):
+            raise zipfile.BadZipFile("A ZIP member has damaged extra fields.")
+        if field == 1 and size == 0xFFFFFFFF:
+            if length < 8:
+                raise zipfile.BadZipFile("A ZIP64 member is missing its size.")
+            size, = struct.unpack_from("<Q", extra, position)
+        if field == 0x7075 and length >= 5 and extra[position] == 1:
+            crc, = struct.unpack_from("<I", extra, position + 1)
+            if name_crc is None:
+                name_crc = zlib.crc32(raw_name)
+            if crc == name_crc:
+                name = extra[position + 5:position + length].decode("utf-8") or name
+        position += length
+    return name, size
+
+
+def preview_zip(source, listing):
+    end = zipfile._EndRecData(source)
+    if not end:
+        raise zipfile.BadZipFile("This file is not a valid ZIP archive.")
+    if end[zipfile._ECD_DISK_NUMBER] or end[zipfile._ECD_DISK_START]:
+        raise zipfile.BadZipFile("ZIP archives split across disks are unsupported.")
+    directory_end = end[zipfile._ECD_LOCATION]
+    if end[zipfile._ECD_SIGNATURE] == zipfile.stringEndArchive64:
+        # Python versions differ in the location stored in the end record,
+        # but both leave the stream just after the fixed ZIP64 end record.
+        directory_end = source.tell() - zipfile.sizeEndCentDir64
+    directory_start = directory_end - end[zipfile._ECD_SIZE]
+    if directory_start < end[zipfile._ECD_OFFSET]:
+        raise zipfile.BadZipFile("The ZIP directory offset is invalid.")
+
+    source.seek(directory_start)
+    while source.tell() < directory_end:
+        if len(listing.members) == PREVIEW_ROWS:
+            raise PreviewLimit("Quick View shows up to 500 members.")
+        available = directory_end - source.tell()
+        header_size = min(available, zipfile.sizeCentralDir)
+        if source.tell() + header_size - directory_start > PREVIEW_ZIP_BYTES:
+            raise PreviewLimit("The ZIP directory exceeded the 8 MiB reading limit.")
+        header = source.read(header_size)
+        if len(header) != zipfile.sizeCentralDir or not header.startswith(zipfile.stringCentralDir):
+            raise zipfile.BadZipFile("The ZIP directory is damaged or incomplete.")
+        record = struct.unpack(zipfile.structCentralDir, header)
+        name_len = record[zipfile._CD_FILENAME_LENGTH]
+        extra_len = record[zipfile._CD_EXTRA_FIELD_LENGTH]
+        comment_len = record[zipfile._CD_COMMENT_LENGTH]
+        record_end = source.tell() + name_len + extra_len + comment_len
+        if record_end > directory_end:
+            raise zipfile.BadZipFile("A ZIP directory entry is incomplete.")
+        if record_end - directory_start > PREVIEW_ZIP_BYTES:
+            raise PreviewLimit("The ZIP directory exceeded the 8 MiB reading limit.")
+        raw_name, extra = source.read(name_len), source.read(extra_len)
+        if len(raw_name) != name_len or len(extra) != extra_len:
+            raise zipfile.BadZipFile("A ZIP directory entry is incomplete.")
+        source.seek(record_end)
+        name, size = zip_preview_fields(record, raw_name, extra)
+        attributes = record[zipfile._CD_EXTERNAL_FILE_ATTRIBUTES]
+        mode = stat.S_IFMT(attributes >> 16)
+        if mode == stat.S_IFLNK:
+            kind = "link"
+        elif name.endswith("/") or mode == stat.S_IFDIR or attributes & 0x10:
+            kind = "folder"
+        else:
+            kind = "file" if mode in (0, stat.S_IFREG) and not attributes & DOS_SPECIAL else "other"
+        listing.add(name, kind, size)
+    if len(listing.members) != end[zipfile._ECD_ENTRIES_TOTAL]:
+        raise zipfile.BadZipFile("The ZIP directory has an invalid member count.")
+
+
+class PreviewReader:
+    def __init__(self, source, limit_message):
+        self.source = source
+        self.limit_message = limit_message
+        self.position = 0
+
+    def read(self, size):
+        remaining = PREVIEW_TAR_BYTES - self.position
+        if size < 0 or (size and not remaining):
+            raise PreviewLimit(self.limit_message)
+        data = self.source.read(min(size, remaining))
+        self.position += len(data)
+        return data
+
+
+class PreviewTarStream(PreviewReader):
+    end_block = False
+
+    def tell(self):
+        return self.position
+
+    def read(self, size):
+        if size > MAX_METADATA:
+            raise PreviewLimit("A TAR metadata record exceeded the 16 MiB reading limit.")
+        if size > PREVIEW_TAR_BYTES - self.position:
+            raise PreviewLimit(self.limit_message)
+        data = super().read(size)
+        self.end_block = size == tarfile.BLOCKSIZE and data == bytes(tarfile.BLOCKSIZE)
+        return data
+
+    def seek(self, offset):
+        # tarfile skips member bodies to get to the next header. Walk forward
+        # in bounded chunks so a declared size cannot bypass the byte budget.
+        if offset < self.position:
+            raise tarfile.ReadError("The TAR archive has an invalid member offset.")
+        if offset > PREVIEW_TAR_BYTES:
+            raise PreviewLimit(self.limit_message)
+        while self.position < offset:
+            if not self.read(min(offset - self.position, CHUNK)):
+                raise tarfile.ReadError("A TAR member ended before its declared size.")
+        return self.position
+
+
+def preview_tar(source, listing):
+    compressed = PreviewReader(source, "The compressed TAR exceeded the 64 MiB reading limit.")
+    with gzip.GzipFile(fileobj=compressed, mode="rb") as inflated:
+        stream = PreviewTarStream(inflated, "The expanded TAR exceeded the 64 MiB reading limit.")
+        with tarfile.open(fileobj=stream, mode="r:") as archive:
+            for item in archive:
+                if item.isdir():
+                    kind = "folder"
+                elif item.issym() or item.islnk():
+                    kind = "link"
+                else:
+                    kind = "file" if item.isfile() else "other"
+                listing.add(item.name, kind, item.size)
+        if not stream.end_block:
+            raise tarfile.ReadError("The TAR archive has a damaged or missing end header.")
+        # Finish reading zero padding so gzip can check its trailer.
+        while block := stream.read(min(CHUNK, max(1, PREVIEW_TAR_BYTES - stream.tell()))):
+            if block.strip(b"\0"):
+                raise tarfile.ReadError("Unexpected data at the end of the TAR archive.")
+
+
+def run_preview(job):
+    listing = ArchiveListing()
+    try:
+        enter_parent(job["parent"])
+        with descriptor(job["name"], os.O_PATH | os.O_NOFOLLOW) as fd, regular_input(fd, preview=True) as source:
+            read = preview_zip if job["zip"] else preview_tar
+            read(source, listing)
+    except PreviewLimit as error:
+        listing.partial = " ".join(filter(None, (listing.partial, str(error))))
+    except PermissionError:
+        return {"error": "You do not have permission to read this archive.", "status": 403}
+    except FileNotFoundError:
+        return {"error": "This archive no longer exists.", "status": 404}
+    except (OSError, EOFError, ValueError, zipfile.BadZipFile, tarfile.TarError, struct.error, zlib.error, RecursionError) as error:
+        return {"error": f"Could not read the archive. {str(error)[:500]}"}
+    return {"listing": {"members": listing.members, "partial": listing.partial}}
+
+
 def run(job):
     global progress
     progress = Progress(job.get("progress", False), job.get("controlled", False))
@@ -438,7 +635,8 @@ if __name__ == "__main__":
         soft, hard = resource.getrlimit(resource.RLIMIT_AS)
         limit = min(value for value in (soft, hard, 256 * 1024**2) if value != resource.RLIM_INFINITY)
         resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
-        result = {"name": run(json.load(sys.stdin))}
+        job = json.load(sys.stdin)
+        result = run_preview(job) if job["operation"] == "preview" else {"name": run(job)}
     except Canceled:
         result = {"canceled": True}
     except MemoryError:

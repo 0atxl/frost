@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import type { FileEntry } from "../../shared/types";
+import { extractionStem } from "../../shared/archives";
 import { fileUrl } from "@/lib/api";
 import { fileType, formatDate, formatSize } from "@/lib/utils";
 import { Button } from "./ui/button";
@@ -17,6 +18,7 @@ import { Tip } from "./ui/tooltip";
 import { FileIcon } from "./file-icon";
 import { OpenWithButton } from "./open-with";
 import { ImagePreview } from "./image-preview";
+import { ArchivePreview } from "./archive-preview";
 const PdfPreview = lazy(() => import("./pdf-preview"));
 const TextContent = lazy(() => import("./text-preview"));
 
@@ -61,6 +63,8 @@ function Content({
         </Button>
       </div>
     );
+  if (!compact && extractionStem(file.name))
+    return <ArchivePreview key={identity} path={file.path} />;
   if (file.kind === "image" && !failed)
     return (
       <ImagePreview

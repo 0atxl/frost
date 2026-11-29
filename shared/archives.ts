@@ -1,3 +1,12 @@
+export interface ArchiveListing {
+  members: {
+    path: string;
+    kind: "file" | "folder" | "link" | "other";
+    size: number | null;
+  }[];
+  partial: string | null;
+}
+
 export function extractionStem(name: string): string | null {
   const suffix = /\.(?:tar\.gz|tgz|zip)$/i.exec(name);
   if (!suffix) return null;
