@@ -1,11 +1,12 @@
 import { ByteCache } from "../../shared/byte-cache";
 import type { FileEntry } from "../../shared/types";
-import { thumbnailUrl } from "./api";
+import { fileUrl, thumbnailUrl } from "./api";
+import { untilAborted, videoThumbnail } from "./media-thumbnail";
 
 type Subscriber = { loaded: (blob: Blob) => void; failed: () => void };
 type Job = {
   key: string;
-  url: string;
+  file: FileEntry;
   generation: number;
   controller: AbortController;
   subscribers: Set<Subscriber>;
@@ -17,7 +18,7 @@ let generation = 0;
 let active = 0;
 
 export function thumbnailKey(file: FileEntry) {
-  return `${file.path}\0${file.modified}\0${file.size}`;
+  return `${file.path}\0${file.modified}\0${file.size}\0${file.kind}`;
 }
 export function clearThumbnailCache() {
   generation++;
@@ -26,18 +27,27 @@ export function clearThumbnailCache() {
   pending.clear();
   queue = [];
 }
+async function load(file: FileEntry, signal: AbortSignal) {
+  if (file.kind === "pdf") {
+    const { pdfThumbnail } = await untilAborted(import("./pdf"), signal);
+    return pdfThumbnail(fileUrl(file), signal);
+  }
+  if (file.kind === "video") return videoThumbnail(fileUrl(file), signal);
+  const response = await fetch(thumbnailUrl(file), {
+    credentials: "same-origin",
+    cache: "no-store",
+    signal,
+  });
+  if (response.status === 401 && !signal.aborted)
+    window.dispatchEvent(new Event("frost:locked"));
+  if (!response.ok) throw new Error("Thumbnail unavailable");
+  return response.blob();
+}
 async function run(job: Job) {
+  const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(10_000)]);
   try {
-    const response = await fetch(job.url, {
-      credentials: "same-origin",
-      cache: "no-store",
-      signal: job.controller.signal,
-    });
-    if (response.status === 401 && !job.controller.signal.aborted)
-      window.dispatchEvent(new Event("frost:locked"));
-    if (!response.ok) throw new Error("Thumbnail unavailable");
-    const blob = await response.blob();
-    if (job.controller.signal.aborted || job.generation !== generation) return;
+    const blob = await load(job.file, signal);
+    if (signal.aborted || job.generation !== generation) return;
     cache.set(job.key, blob, blob.size);
     for (const subscriber of job.subscribers) subscriber.loaded(blob);
   } catch {
@@ -72,7 +82,7 @@ export function requestThumbnail(
   if (!job) {
     job = {
       key,
-      url: thumbnailUrl(file),
+      file,
       generation,
       controller: new AbortController(),
       subscribers: new Set(),

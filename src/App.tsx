@@ -2024,6 +2024,7 @@ export function App({
                     files={visible}
                     directoryEntries={listing?.entries || []}
                     view={view}
+                    showThumbnails={browsingFiles}
                     showKind={showKind}
                     selected={selected}
                     cutPaths={cutPaths}

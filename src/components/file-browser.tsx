@@ -160,9 +160,11 @@ export function fileActionDisabled(
 function Thumbnail({ file }: { file: FileEntry }) {
   const [failed, setFailed] = useState(false);
   useEffect(() => setFailed(false), [file.path, file.modified]);
+  const cached = file.kind === "pdf" || file.kind === "video" ||
+    (file.kind === "image" && file.extension !== "svg");
   return (
     <div className={`thumbnail thumbnail-${file.kind}`}>
-      {file.kind === "image" && file.accessible && file.extension !== "svg" ? (
+      {cached && file.accessible ? (
         <CachedThumbnail file={file} />
       ) : file.kind === "image" && !failed && file.accessible ? (
         <img
@@ -198,6 +200,7 @@ interface Props {
   files: FileEntry[];
   directoryEntries: FileEntry[];
   view: "grid" | "list";
+  showThumbnails: boolean;
   showKind: boolean;
   selected: Set<string>;
   cutPaths: Set<string>;
@@ -334,6 +337,7 @@ function FileBrowserContents({
   files,
   directoryEntries,
   view,
+  showThumbnails,
   showKind,
   selected,
   cutPaths,
@@ -636,7 +640,7 @@ function FileBrowserContents({
         >
           {view === "grid" ? (
             <>
-              <Thumbnail file={file} />
+              {showThumbnails && <Thumbnail file={file} />}
               <div className="file-caption">
                 <span className="file-name" title={file.name}>
                   {file.name}

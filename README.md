@@ -49,7 +49,7 @@ The development UI uses port 4317 and proxies the filesystem service on port 431
 - System Trash with restore, Undo when the desktop returns the new Trash item, permanent deletion, and confirmed emptying. Old Frost Trash items remain available for recovery.
 - Mounted drives and volumes in the Devices sidebar, refreshed every eight seconds. Unmounted volumes are labeled through their tooltip and remain disabled; mount or unlock them using the system desktop.
 - Mounted SSHFS folders, including read-only mounts. Frost uses their local paths and does not establish SSH connections.
-- Image thumbnails with a bounded memory cache; image, PDF, audio, video, Markdown, code, and text previews. Unsupported files retain metadata and can be checked for readable text.
+- Grid thumbnails for images, PDFs, and videos. Quick View supports images, PDFs, audio, video, Markdown, code, and text. Unsupported files retain metadata and can be checked for readable text.
 - A resizable inspector and Quick View. Images and videos determine the preview window's proportions within screen limits; documents use a scrolling reading area. Space opens and closes Quick View.
 - Open in default app and an Open with submenu populated from registered Linux file associations, plus Open folder in new browser tab. In file menus, hover over Open with or click it to expand the submenu. In Quick View, click Open with for an anchored dropdown; the preview stays open. File changes made in Frost notify other tabs on the same origin.
 - Light/dark/system appearance, a matching app lock, delayed loading indicator, and notifications with a countdown that pauses during interaction.
@@ -89,13 +89,13 @@ Search runs on demand without a persistent index. It returns up to 250 results, 
 
 ## Thumbnail cache
 
-Grid view reuses generated image thumbnails when you revisit a folder. Each browser tab keeps up to 32 MiB of compressed thumbnails in memory, and the server has a separate 32 MiB cache shared across tabs. Each cache also has a 1,024-entry limit and drops the least recently used entries first. These limits cover cached image payloads; decoding, visible images, and the rest of the app use additional RAM.
+Grid view reuses thumbnails when you revisit a folder. Images, PDF pages, and video stills share a 32 MiB cache of compressed thumbnails per tab. The server has a separate 32 MiB cache for generated image thumbnails. Each cache holds up to 1,024 entries and drops the least recently used entries first. Decoding and displaying visible thumbnails uses additional memory.
 
-Frost requests thumbnails only near the visible area, with at most two requests per tab and two image-generation jobs on the server. File paths, modification times, and sizes identify cached versions. Refresh or refocus after external file changes so the folder listing picks up their new versions.
+Frost starts up to two thumbnail jobs per tab for tiles in or within 64 pixels of the visible area. Scrolling a tile out of that area cancels its unfinished work. The server runs up to two image-generation jobs at a time. File paths, kinds, modification times, and sizes identify cached versions. Refresh or refocus after external file changes so the folder listing picks up their new versions.
 
 Locking clears the tab caches and the shared server cache. Automatic expiry clears each expired tab's cache, and the server cache clears when the last session expires. Closing a tab or restarting the server also discards its cache. Frost does not save thumbnail cache files or use persistent browser storage for them. Thumbnail responses use `Cache-Control: no-store`.
 
-SVGs display directly. PDFs, videos, and other file types keep their existing icons in the grid; their Quick View previews are unchanged.
+SVGs display directly. PDF thumbnails show page one. Video thumbnails show a single frame without playing sound. Protected PDFs, unsupported codecs, and files that fail to decode or exceed the ten-second thumbnail deadline show their file type's icon.
 
 ## Trash
 

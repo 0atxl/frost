@@ -7,7 +7,7 @@ import {
   ZoomOut,
 } from "lucide-react";
 import type { PDFDocumentProxy, RenderTask } from "pdfjs-dist";
-import pdfWorker from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import { openPdf } from "@/lib/pdf";
 import { Button } from "./ui/button";
 export default function PdfPreview({
   url,
@@ -26,36 +26,28 @@ export default function PdfPreview({
     [loading, setLoading] = useState(true);
   useEffect(() => {
     let cancelled = false;
-    let dispose: (() => void) | undefined;
     setError("");
     setPage(1);
     setLoading(true);
     setDoc(null);
-    import("pdfjs-dist").then((pdf) => {
-      if (cancelled) return;
-      pdf.GlobalWorkerOptions.workerSrc = pdfWorker;
-      const task = pdf.getDocument({ url, withCredentials: true });
-      dispose = () => {
-        void task.destroy();
-      };
-      task.promise
-        .then((value) => {
-          if (!cancelled) setDoc(value);
-        })
-        .catch((e) => {
-          if (!cancelled) {
-            setError(
-              e.name === "PasswordException"
-                ? "This PDF is password protected. Download it to open in your PDF reader."
-                : "This PDF could not be previewed.",
-            );
-            setLoading(false);
-          }
-        });
-    });
+    const task = openPdf(url);
+    task.promise
+      .then((value) => {
+        if (!cancelled) setDoc(value);
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setError(
+            e.name === "PasswordException"
+              ? "This PDF is password protected. Download it to open in your PDF reader."
+              : "This PDF could not be previewed.",
+          );
+          setLoading(false);
+        }
+      });
     return () => {
       cancelled = true;
-      dispose?.();
+      void task.destroy();
     };
   }, [url]);
   useEffect(() => {

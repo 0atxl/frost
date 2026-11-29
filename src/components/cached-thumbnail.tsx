@@ -7,66 +7,56 @@ export function CachedThumbnail({ file }: { file: FileEntry }) {
   const host = useRef<HTMLSpanElement>(null);
   const key = thumbnailKey(file);
   const [image, setImage] = useState<{ key: string; url: string } | null>(null);
-  const [failed, setFailed] = useState<string | null>(null);
   useLayoutEffect(() => {
     const node = host.current;
     if (!node) return;
-    let alive = true,
-      objectUrl = "",
-      started = false;
+    let alive = true;
+    let objectUrl = "";
     let unsubscribe: (() => void) | undefined;
-    const start = () => {
-      if (started || !alive) return;
-      started = true;
-      unsubscribe = requestThumbnail(file, {
-        loaded(blob) {
-          if (!alive) return;
-          objectUrl = URL.createObjectURL(blob);
-          setFailed(null);
-          setImage({ key, url: objectUrl });
-        },
-        failed() {
-          if (alive) setFailed(key);
-        },
-      });
+    const release = () => {
+      unsubscribe?.();
+      unsubscribe = undefined;
+      if (objectUrl) {
+        URL.revokeObjectURL(objectUrl);
+        objectUrl = "";
+        setImage(null);
+      }
     };
-    // Virtual rows include overscan. Fetch only the visible/near-visible thumbnails.
-    const bounds = node.getBoundingClientRect();
-    const root = node.closest(".file-scroll");
-    const pane = root?.getBoundingClientRect();
-    if (
-      bounds.bottom >= (pane?.top ?? 0) - 64 &&
-      bounds.top <= (pane?.bottom ?? innerHeight) + 64
-    )
-      start();
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          start();
-          observer.disconnect();
+        if (!alive) return;
+        if (!entries.at(-1)?.isIntersecting) {
+          release();
+        } else if (!unsubscribe) {
+          unsubscribe = requestThumbnail(file, {
+            loaded(blob) {
+              objectUrl = URL.createObjectURL(blob);
+              setImage({ key, url: objectUrl });
+            },
+            failed: () => setImage(null),
+          });
         }
       },
-      { root, rootMargin: "64px" },
+      { root: node.closest(".file-scroll"), rootMargin: "64px" },
     );
     observer.observe(node);
     return () => {
       alive = false;
       observer.disconnect();
-      unsubscribe?.();
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      release();
     };
-  }, [key, file.path, file.modified, file.size]);
+  }, [key]);
   return (
     <span ref={host} className="cached-thumbnail">
-      {image?.key === key && failed !== key ? (
+      {image?.key === key ? (
         <img
           src={image.url}
           alt=""
           decoding="async"
-          onError={() => setFailed(key)}
+          onError={() => setImage((current) => current === image ? null : current)}
         />
       ) : (
-        <FileIcon kind="image" size={52} />
+        <FileIcon kind={file.kind} size={file.kind === "image" ? 52 : 44} />
       )}
     </span>
   );
