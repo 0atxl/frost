@@ -189,9 +189,9 @@
   }
   .main-shell {
     position: relative;
-    display: flex;
+    display: grid;
     flex: 1;
-    flex-direction: column;
+    grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr);
     min-width: 0;
     height: 100%;
   }
@@ -387,9 +387,26 @@
   }
   .workspace {
     display: flex;
-    flex: 1;
+    grid-area: 2 / 1;
     min-height: 0;
     position: relative;
+  }
+  .workspace-dock {
+    grid-area: 2 / 1;
+    z-index: 25;
+    align-self: end;
+    display: flex;
+    align-items: flex-end;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px;
+    max-height: 100%;
+    overflow-y: auto;
+    pointer-events: none;
+  }
+  .workspace-dock > section {
+    width: min(320px, 100%);
+    pointer-events: auto;
   }
   .file-browser {
     flex: 1;
@@ -759,11 +776,7 @@
     --operation-tint: #96969f;
   }
   .operation-floating {
-    position: absolute;
-    bottom: 32px;
-    right: 8px;
-    z-index: 25;
-    width: min(320px, calc(100% - 16px));
+    margin-left: auto;
     border: 1px solid var(--line-strong);
     border-radius: 7px;
     box-shadow: var(--shadow);
@@ -2050,6 +2063,13 @@
   }
 }
 @media (max-width: 850px) {
+  .main-shell:has(.browse-pane:not(.browse-away) .preview-aside):has(.miniplayer:not([hidden])) {
+    grid-template-rows: auto minmax(0, 1fr) auto auto;
+  }
+  .main-shell:has(.browse-pane:not(.browse-away) .preview-aside) .workspace-dock:has(.miniplayer:not([hidden])) {
+    grid-row: 3;
+    max-height: 40dvh;
+  }
   .sidebar {
     width: 160px;
     flex-basis: 160px;
@@ -2280,6 +2300,103 @@
   .quicklook-media .video-preview video {
     width: 100%;
     height: 100%;
+  }
+  .quicklook-media .video-preview {
+    flex-direction: column;
+  }
+  .quicklook-media .preview-media-host {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+  }
+  .quicklook-workspace .audio-preview {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    gap: 6px;
+    padding: 12px 16px;
+  }
+  .quicklook-workspace .audio-art {
+    flex: 1;
+    min-height: 0;
+    margin: 0;
+  }
+  .pin-media {
+    align-self: center;
+    margin: 4px;
+  }
+  .miniplayer {
+    min-width: 0;
+    overflow: hidden;
+    border: 1px solid var(--line-strong);
+    border-radius: 7px;
+    background: var(--sidebar);
+    box-shadow: var(--shadow);
+  }
+  .miniplayer[hidden],
+  .miniplayer-media:not(:has(video)) {
+    display: none;
+  }
+  .miniplayer-media video {
+    display: block;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 16 / 9;
+    max-height: 32dvh;
+    object-fit: contain;
+    background: black;
+  }
+  .miniplayer-heading {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 2px 4px 2px 10px;
+  }
+  .miniplayer-heading strong {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 500;
+  }
+  .miniplayer p {
+    margin: 4px 10px 8px;
+    color: var(--danger);
+  }
+  .miniplayer button {
+    flex-shrink: 0;
+  }
+  .miniplayer-controls,
+  .miniplayer-seek,
+  .miniplayer-volume {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .miniplayer-controls {
+    flex-wrap: wrap;
+    padding: 3px 6px;
+    border-top: 1px solid var(--line);
+  }
+  .miniplayer-seek {
+    flex: 1 1 170px;
+  }
+  .miniplayer-volume {
+    flex: 0 1 74px;
+  }
+  .miniplayer-controls input {
+    flex: 1;
+    width: 0;
+    min-width: 0;
+    height: 24px;
+    accent-color: var(--accent);
+  }
+  .miniplayer-seek span {
+    color: var(--muted);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
   .quicklook-details {
     width: 250px;

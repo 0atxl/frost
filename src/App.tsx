@@ -84,6 +84,7 @@ import {
 } from "./components/file-browser";
 import { Preview } from "./components/preview";
 import { QuickView } from "./components/quick-view";
+import { Miniplayer } from "./components/miniplayer";
 import { ChangeKey } from "./components/change-key";
 import { OpenWithSubmenu } from "./components/open-with";
 import { ViewOptions } from "./components/view-options";
@@ -1010,7 +1011,7 @@ export function App({
     const key = (event: globalThis.KeyboardEvent) => {
       if (blocked || event.defaultPrevented) return;
       const target = event.target;
-      if (!(target instanceof HTMLElement) || target.closest('[role="menu"],.operation-details,.transfer-conflict')) return;
+      if (!(target instanceof HTMLElement) || target.closest('[role="menu"],.operation-details,.transfer-conflict,.media-preview,.miniplayer')) return;
       if (event.code === "Space" && target.closest(".shelf-trigger")) return;
       const input = isEditable(target);
       if (analyzing) {
@@ -1112,7 +1113,7 @@ export function App({
       if (!clipboardData || isEditable(target) || isEditable(document.activeElement) ||
           document.querySelector('[role="menu"],[role="dialog"],[role="alertdialog"]'))
         return;
-      if (target instanceof Element && target.closest(".operation-details,.transfer-conflict")) return;
+      if (target instanceof Element && target.closest(".operation-details,.transfer-conflict,.media-preview,.miniplayer")) return;
 
       const item = Array.from(clipboardData.items).find(({ kind, type }) => kind === "file" && type === "image/png");
       const png = item?.getAsFile() ?? Array.from(clipboardData.files).find(({ type }) => type === "image/png");
@@ -2124,9 +2125,12 @@ export function App({
               </div>
             )}
           </div>
-          {(!preview || !browsingFiles) && (
-            <OperationActivity operations={operations} floating theme={effectiveTheme} home={session.home} />
-          )}
+          <div className="workspace-dock">
+            <Miniplayer />
+            {(!preview || !browsingFiles) && (
+              <OperationActivity operations={operations} floating theme={effectiveTheme} home={session.home} />
+            )}
+          </div>
           <footer className="statusbar">
             <span className="status-folder" title={showCollections ? undefined : toolbarPath}>
               {title}

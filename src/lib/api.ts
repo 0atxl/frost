@@ -215,6 +215,8 @@ export const api = {
   changeKey: (currentKey: string, newKey: string) =>
     post<{ ok: boolean }>("/api/auth/key", { currentKey, newKey }),
   devices: () => request<Device[]>("/api/devices"),
+  checkMedia: (file: FileEntry, signal: AbortSignal) =>
+    responseFor(fileUrl(file), { method: "HEAD", cache: "no-store", signal }),
   openExternal: (path: string, application?: string) =>
     post<{ ok: boolean }>("/api/open", { path, application }),
   applications: (path: string, signal?: AbortSignal) =>

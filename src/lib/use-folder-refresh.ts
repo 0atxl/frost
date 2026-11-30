@@ -44,7 +44,7 @@ export function useFolderRefresh(options: Options) {
       !closed && latest.current.enabled &&
       latest.current.path === path && latest.current.hidden === hidden;
     const editing = () => latest.current.paused || !!document.activeElement?.closest(
-      "input,textarea,select,[contenteditable=true]",
+      "input:not([type=range]),textarea,select,[contenteditable=true]",
     );
     const schedule = () => {
       if (!current() || failed || !pending || running || timer || editing()) return;

@@ -55,11 +55,12 @@ export function QuickView({
   // ImagePreview promotes the decoded image in the same update as onMediaSize.
   const measured = visual ? media : null;
   const panelWidth = details ? Math.min(250, maxWidth * 0.35) : 0;
+  const chromeHeight = file?.kind === "video" ? 82 : 46;
   const scale = measured
     ? Math.min(
         1,
         (maxWidth - panelWidth) / measured.width,
-        (maxHeight - 46) / measured.height,
+        (maxHeight - chromeHeight) / measured.height,
       )
     : 1;
   const archive = file && file.kind !== "folder" && extractionStem(file.name);
@@ -76,7 +77,7 @@ export function QuickView({
   const height = Math.min(
     maxHeight,
     measured
-      ? Math.max(details ? 260 : 0, measured.height * scale) + 46
+      ? Math.max(details ? 260 : 0, measured.height * scale) + chromeHeight
       : document
         ? 720
         : visual
@@ -98,7 +99,7 @@ export function QuickView({
           if (
             event.code === "Space" &&
             !(event.target as HTMLElement).closest(
-              'input,textarea,select,[contenteditable=true],[role="menu"]',
+              'input,textarea,select,[contenteditable=true],[role="menu"],.media-preview',
             )
           ) {
             event.preventDefault();

@@ -11,6 +11,7 @@ import { readStorage } from "../lib/utils";
 import { clearThumbnailCache } from "../lib/thumbnail-cache";
 import { toast } from "./ui/notifications";
 import { App } from "../App";
+import { MediaPlayerProvider } from "./miniplayer";
 
 export function AppLock() {
   const [status, setStatus] = useState<LockStatus | null>(null);
@@ -178,18 +179,20 @@ export function AppLock() {
   }
   if (status?.unlocked)
     return (
-      <App
-        onLock={lock}
-        idleMinutes={status.idleMinutes}
-        onIdleChange={async (minutes) => {
-          try {
-            setStatus(await api.lockSettings(minutes));
-            channel.current?.postMessage("settings");
-          } catch (error) {
-            toast.error((error as Error).message);
-          }
-        }}
-      />
+      <MediaPlayerProvider>
+        <App
+          onLock={lock}
+          idleMinutes={status.idleMinutes}
+          onIdleChange={async (minutes) => {
+            try {
+              setStatus(await api.lockSettings(minutes));
+              channel.current?.postMessage("settings");
+            } catch (error) {
+              toast.error((error as Error).message);
+            }
+          }}
+        />
+      </MediaPlayerProvider>
     );
   return (
     <div

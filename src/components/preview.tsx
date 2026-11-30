@@ -6,7 +6,6 @@ import {
   Link2,
   LoaderCircle,
   Maximize2,
-  Music2,
   X,
 } from "lucide-react";
 import type { FileEntry } from "../../shared/types";
@@ -19,6 +18,7 @@ import { FileIcon } from "./file-icon";
 import { OpenWithButton } from "./open-with";
 import { ImagePreview } from "./image-preview";
 import { ArchivePreview } from "./archive-preview";
+import { MediaPreview } from "./miniplayer";
 const PdfPreview = lazy(() => import("./pdf-preview"));
 const TextContent = lazy(() => import("./text-preview"));
 
@@ -86,39 +86,10 @@ function Content({
         <PdfPreview url={fileUrl(file)} compact={compact} />
       </Suspense>
     );
-  if (file.kind === "video" && !failed)
+  if ((file.kind === "audio" || file.kind === "video") && !failed)
     return (
-      <div className="video-preview">
-        <video
-          key={identity}
-          controls
-          preload="metadata"
-          playsInline
-          onLoadedMetadata={(event) =>
-            onMediaSize?.(
-              event.currentTarget.videoWidth,
-              event.currentTarget.videoHeight,
-            )
-          }
-          src={fileUrl(file)}
-          onError={() => setFailedFile(identity)}
-        />
-      </div>
-    );
-  if (file.kind === "audio" && !failed)
-    return (
-      <div className="audio-preview">
-        <div className="audio-art">
-          <Music2 size={50} strokeWidth={1} />
-        </div>
-        <audio
-          key={identity}
-          controls
-          preload="metadata"
-          src={fileUrl(file)}
-          onError={() => setFailedFile(identity)}
-        />
-      </div>
+      <MediaPreview key={identity} file={file} compact={compact} onMediaSize={onMediaSize}
+        onError={() => setFailedFile(identity)} />
     );
   if (file.kind === "text" || file.kind === "code" || asText || line)
     return (
