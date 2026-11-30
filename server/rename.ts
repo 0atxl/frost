@@ -64,7 +64,7 @@ export function startRenames(unnamedFile?: number) {
     async link(dest: RenameEntry) {
       const reply = await exchange([folder(dest.parent), dest.name]);
       if (reply !== "OK")
-        throw new FileError(`Could not publish the screenshot at ${path.join(dest.parent.location, dest.name)} (${reply}).`);
+        throw new FileError(`Could not save ${path.join(dest.parent.location, dest.name)} (${reply}).`);
     },
   };
 }

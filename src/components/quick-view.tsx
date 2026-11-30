@@ -16,6 +16,7 @@ export function QuickView({
   onOpen,
   onCopyPath,
   allowOpenWith,
+  onEdit,
   line,
 }: {
   file: FileEntry | null;
@@ -24,6 +25,7 @@ export function QuickView({
   onOpen: (path: string) => void;
   onCopyPath: (path: string) => void;
   allowOpenWith?: boolean;
+  onEdit?: (file: FileEntry) => void;
   line?: number;
 }) {
   const [viewport, setViewport] = useState({
@@ -99,7 +101,7 @@ export function QuickView({
           if (
             event.code === "Space" &&
             !(event.target as HTMLElement).closest(
-              'input,textarea,select,[contenteditable=true],[role="menu"],.media-preview',
+              'input,textarea,select,[contenteditable=true],[role="menu"],.media-preview,[data-edit-file]',
             )
           ) {
             event.preventDefault();
@@ -125,6 +127,7 @@ export function QuickView({
           onOpen={onOpen}
           onCopyPath={onCopyPath}
           allowOpenWith={allowOpenWith}
+          onEdit={onEdit}
           line={line}
           onMediaSize={(width, height) => {
             if (file && width > 0 && height > 0)

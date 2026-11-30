@@ -85,6 +85,8 @@ import {
 import { Preview } from "./components/preview";
 import { QuickView } from "./components/quick-view";
 import { Miniplayer } from "./components/miniplayer";
+import { ConversionDialog } from "./components/conversion-dialog";
+import { FileEditor } from "./components/file-editor";
 import { ChangeKey } from "./components/change-key";
 import { OpenWithSubmenu } from "./components/open-with";
 import { ViewOptions } from "./components/view-options";
@@ -229,6 +231,8 @@ export function App({
   const [shelf, setShelf] = useState(() => new Map<string, ShelfEntry>());
   const [shelfOpen, setShelfOpen] = useState(false);
   const [collectionAction, setCollectionAction] = useState<CollectionAction | null>(null);
+  const [conversion, setConversion] = useState<{ files: FileEntry[]; clean: boolean; readOnly: boolean } | null>(null);
+  const [editor, setEditor] = useState<FileEntry | null>(null);
   const browsingFiles = !showTrash && !showCollections && !analyzing;
   const shelfDestination = browsingFiles && listing && !listing.readOnly ? listing.path : undefined;
   const shelfTooLarge = useMemo(
@@ -703,6 +707,10 @@ export function App({
   function handleAction(action: FileAction, files = selectedFiles) {
     if (!browsingFiles || !files.length || fileActionDisabled(action, files, listing?.readOnly, !!busy))
       return;
+    if (action === "convert" || action === "remove-metadata") {
+      setConversion({ files: sortFiles(files, sort, direction), clean: action === "remove-metadata", readOnly: listing?.readOnly ?? true });
+      return;
+    }
     if (action === "add-to-shelf") {
       const additions = files.filter((file) => file.kind !== "folder" && !shelf.has(file.path));
       if (!additions.length) {
@@ -1006,12 +1014,12 @@ export function App({
     }
   };
   useEffect(() => {
-    const blocked = editDialog || shelfOpen || collectionAction || deletion ||
+    const blocked = editDialog || shelfOpen || collectionAction || conversion || editor || deletion ||
       purgeItems || shortcuts || findOpen || changeKey;
     const key = (event: globalThis.KeyboardEvent) => {
       if (blocked || event.defaultPrevented) return;
       const target = event.target;
-      if (!(target instanceof HTMLElement) || target.closest('[role="menu"],.operation-details,.transfer-conflict,.media-preview,.miniplayer')) return;
+      if (!(target instanceof HTMLElement) || target.closest('[role="menu"],.operation-details,.transfer-conflict,.media-preview,.miniplayer,[data-edit-file]')) return;
       if (event.code === "Space" && target.closest(".shelf-trigger")) return;
       const input = isEditable(target);
       if (analyzing) {
@@ -1708,10 +1716,7 @@ export function App({
                               : "Selected items"}
                         </Dropdown.Label>
                         {actionsPage === "selection" && browsingFiles ? (
-                          fileActionsFor(
-                            focusedFile || undefined,
-                            selectedFiles.length,
-                          ).map(({ id, label, icon: Icon, shortcut }) =>
+                          fileActionsFor(selectedFiles).map(({ id, label, icon: Icon, shortcut }) =>
                             id === "open-with" ? (
                               <OpenWithSubmenu
                                 key={id}
@@ -2195,6 +2200,11 @@ export function App({
       </div>
       <OperationDetails operations={operations} />
       <TransferConflictDialog operations={operations} />
+      {conversion && <ConversionDialog {...conversion} refresh={refresh} close={() => setConversion(null)} />}
+      {editor && <FileEditor key={editor.path} file={editor} refresh={refresh} close={() => {
+        setEditor(null);
+        if (browsingFiles) setQuickLook(editor);
+      }} />}
       {collectionAction && (
         <CollectionDialog
           action={collectionAction}
@@ -2442,6 +2452,7 @@ export function App({
         onOpen={go}
         onCopyPath={copyPath}
         allowOpenWith={!showCollections}
+        onEdit={browsingFiles ? (file) => { setEditor(file); setQuickLook(null); } : undefined}
       />
       <Dialog open={shortcuts} onOpenChange={setShortcuts}>
         <DialogContent>

@@ -51,10 +51,15 @@ The development UI uses port 4317 and proxies the filesystem service on port 431
 - Mounted SSHFS folders, including read-only mounts. Frost uses their local paths and does not establish SSH connections.
 - Grid thumbnails for images, PDFs, and videos. Quick View supports images, PDFs, audio, video, Markdown, code, and text. Unsupported files retain metadata and can be checked for readable text.
 - A resizable inspector and Quick View. Images and videos determine the preview window's proportions within screen limits; documents use a scrolling reading area. Space opens and closes Quick View.
+- Choose **Convert** in the file menu to save JPEG, PNG, or WebP copies, or to arrange selected images as pages in one PDF. **Remove metadata** re-encodes JPEG, PNG, and WebP copies, applies the photo's orientation, and strips embedded metadata including GPS.
+- For PDFs, **Convert** offers Word (.docx). Frost exports selectable text as editable paragraphs. Tables and columns can lose their layout. Scans need OCR first. Only this conversion requires local Poppler (`poppler` on Arch, `poppler-utils` on Debian or Ubuntu).
+- In Quick View, **Edit file** opens crop, rotation, and resize controls for still images. For PDFs, preview, rotate, reorder, or remove pages. Both editors save a numbered copy beside the source when the name is taken. PDF page copies can lose document-level features such as bookmarks and interactive forms.
+- Edit writable UTF-8 plain text and Markdown files up to 1 MiB in Quick View. Choose **Save changes** to write your draft. If another editor saves first, Frost shows its version beside your draft so you can merge the text or choose which version to keep.
+- If Frost cannot safely replace the file, choose **Download draft** to save the text separately. An interrupted save can leave a hidden `.frost-edit-*` folder beside the file. After the exchange, its `version` entry holds the displaced file.
 - Open in default app and an Open with submenu populated from registered Linux file associations, plus Open folder in new browser tab. In file menus, hover over Open with or click it to expand the submenu. In Quick View, click Open with for an anchored dropdown; the preview stays open. File changes made in Frost notify other tabs on the same origin.
 - Light/dark/system appearance, a matching app lock, delayed loading indicator, and notifications with a countdown that pauses during interaction.
 
-File operations affect real files. Archive actions add a numbered suffix when the destination exists. Other file operations report name collisions and skip the conflicting item. Files changed concurrently by another process can cause an operation to fail. Refresh or refocus Frost after external changes.
+File operations affect real files. Archive actions and saved copies add a numbered suffix when the destination exists. Files changed concurrently by another process can cause an operation to fail. Refresh or refocus Frost after external changes.
 
 ## Available folders and state
 

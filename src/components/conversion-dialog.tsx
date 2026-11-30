@@ -1,0 +1,129 @@
+import { useEffect, useRef, useState } from "react";
+import { imageFormats, type ConversionRequest, type ConversionResult, type ConversionTarget } from "../../shared/conversion";
+import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS } from "../../shared/request-limits";
+import type { FileEntry } from "../../shared/types";
+import { api } from "@/lib/api";
+import { Button } from "./ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
+import { FormatField, formatLabels, movePage, PageOrder } from "./conversion-controls";
+const basename = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+
+function selectionLimitError(data: ConversionRequest) {
+  if (data.paths.length > MAX_OPERATION_PATHS)
+    return `Select fewer files. You can convert up to ${MAX_OPERATION_PATHS} files at once.`;
+  if (new TextEncoder().encode(JSON.stringify(data)).byteLength > MAX_JSON_BODY_BYTES)
+    return `Select fewer files. Their paths make the request larger than ${MAX_JSON_BODY_BYTES / 1024} KiB.`;
+  return "";
+}
+
+function CopyResults({ result }: { result: ConversionResult }) {
+  return (
+    <div className="conversion-results">
+      {result.errors.length > 0 && <section>
+        <h3>Failed files</h3>
+        <ul>{result.errors.map(({ path, message }) => (
+          <li key={path}><strong title={path}>{basename(path)}</strong><p>{message}</p></li>
+        ))}</ul>
+      </section>}
+      {result.copies.length > 0 && <section>
+        <h3>Saved copies</h3>
+        <ul>{result.copies.map(({ path, sources, warning }) => (
+          <li key={path}>
+            <strong title={path}>{basename(path)}</strong>
+            <p>From {sources.map(basename).join(", ")}</p>
+            {warning && <p>{warning}</p>}
+          </li>
+        ))}</ul>
+      </section>}
+    </div>
+  );
+}
+
+export function ConversionDialog({ files, clean, readOnly, refresh, close }: {
+  files: FileEntry[];
+  clean: boolean;
+  readOnly: boolean;
+  refresh: () => void;
+  close: () => void;
+}) {
+  const images = files.filter((file) => file.kind === "image").length;
+  const pdfs = files.filter((file) => file.kind === "pdf").length;
+  const targets: ConversionTarget[] = [];
+  if (images) targets.push(...imageFormats);
+  if (images === files.length) targets.push("pdf");
+  if (pdfs) targets.push("docx");
+  const [target, setTarget] = useState<ConversionTarget>(clean ? "clean" : targets[0]);
+  const [order, setOrder] = useState(files);
+  const [result, setResult] = useState<ConversionResult | null>(null);
+  const [error, setError] = useState("");
+  const [running, setRunning] = useState(false);
+  const request = useRef<AbortController | null>(null);
+  useEffect(() => () => request.current?.abort(), []);
+  const data = { paths: order.map((file) => file.path), target };
+  const limitError = selectionLimitError(data);
+
+  async function save() {
+    if (request.current || readOnly || limitError) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setRunning(true);
+    setError("");
+    try {
+      const reply = await api.convert(data, controller.signal);
+      if (!controller.signal.aborted) setResult(reply);
+    } catch (reason) {
+      if (!controller.signal.aborted) setError((reason as Error).message);
+    } finally {
+      request.current = null;
+      if (!controller.signal.aborted) {
+        setRunning(false);
+        refresh();
+      }
+    }
+  }
+  const count = target === "docx" ? pdfs : images;
+  const description = clean
+    ? "Re-encode JPEG, PNG, or WebP copies in their original format. Each copy keeps the visible orientation and drops embedded metadata, including GPS."
+    : target === "docx"
+      ? "Export selectable text as editable Word paragraphs. Tables and columns may change reading order or lose their layout. Scanned pages need OCR. Requires local Poppler (pdftotext)."
+      : target === "pdf"
+        ? "Save one PDF with one image per page. Each page uses a JPEG on a white background. All pages must be readable to save the PDF."
+        : `Re-encode each image as a ${formatLabels[target]} copy beside its source.` +
+          (target === "jpeg" ? " Transparent areas become white." : "");
+  const copies = result?.copies.length ?? 0;
+  const summary = copies === 1 ? "Saved 1 copy." : `Saved ${copies} copies.`;
+  return (
+    <Dialog open onOpenChange={(open) => { if (!open && !running) close(); }}>
+      <DialogContent className="conversion-dialog" showCloseButton={!running}>
+        <DialogTitle>{clean ? "Remove metadata" : "Convert files"}</DialogTitle>
+        <DialogDescription>
+          {result ? summary + (clean && copies ? " Each copy was re-encoded." : "") :
+            files.length === 1 ? files[0].name : `${files.length} files selected`}
+        </DialogDescription>
+        {result ? <CopyResults result={result} /> : <>
+          {!clean && <FormatField label="Convert to" formats={targets} value={target} change={setTarget} disabled={running} />}
+          <p className="conversion-note">{description}</p>
+          {count < files.length && (
+            <p className="conversion-note">
+              {count} of {files.length} selected files {target === "docx" ? "have a PDF extension" : "have image extensions"}.
+              {" "}Other file types will appear under Failed files.
+            </p>
+          )}
+          {limitError && <p role="alert" className="form-error">{limitError}</p>}
+          {target === "pdf" && !limitError && <PageOrder items={order} id={(file) => file.path} label={(file) => file.name}
+            disabled={running} move={(index, step) => setOrder((old) => movePage(old, index, step))} />}
+          {readOnly && <p role="alert" className="form-error">This folder is read-only. Choose files in a writable folder.</p>}
+          {error && <p role="alert" className="form-error">{error}</p>}
+        </>}
+        <div className="dialog-actions">
+          {result ? <Button variant="default" onClick={close}>Done</Button> : <>
+            <Button variant="outline" disabled={running} onClick={close}>Cancel</Button>
+            <Button variant="default" disabled={readOnly || running || !!limitError} onClick={() => void save()}>
+              {running ? "Saving…" : target === "pdf" ? "Save PDF" : files.length === 1 ? "Save copy" : "Save copies"}
+            </Button>
+          </>}
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}

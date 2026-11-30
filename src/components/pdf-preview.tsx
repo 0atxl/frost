@@ -12,9 +12,13 @@ import { Button } from "./ui/button";
 export default function PdfPreview({
   url,
   compact = false,
+  pageNumber,
+  rotation = 0,
 }: {
   url: string;
   compact?: boolean;
+  pageNumber?: number;
+  rotation?: number;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null),
     container = useRef<HTMLDivElement>(null);
@@ -65,12 +69,13 @@ export default function PdfPreview({
     let task: RenderTask | undefined;
     setLoading(true);
     doc
-      .getPage(page)
+      .getPage(pageNumber ?? page)
       .then((pdfPage) => {
         if (cancelled || !canvas.current) return;
-        const viewport = pdfPage.getViewport({ scale: 1 });
+        const angle = (pdfPage.rotate + rotation) % 360;
+        const viewport = pdfPage.getViewport({ scale: 1, rotation: angle });
         const scale = Math.max(0.1, (width - 24) / viewport.width) * zoom;
-        const sized = pdfPage.getViewport({ scale });
+        const sized = pdfPage.getViewport({ scale, rotation: angle });
         const ratio = Math.min(window.devicePixelRatio || 1, 2);
         const element = canvas.current;
         element.width = Math.floor(sized.width * ratio);
@@ -97,7 +102,7 @@ export default function PdfPreview({
       cancelled = true;
       task?.cancel();
     };
-  }, [doc, page, zoom, width]);
+  }, [doc, page, pageNumber, rotation, zoom, width]);
   return (
     <div className={`pdf-view ${compact ? "pdf-compact" : ""}`} ref={container}>
       {error ? (
@@ -106,7 +111,7 @@ export default function PdfPreview({
         <>
           <div className="pdf-canvas">
             {loading && <LoaderCircle className="spin pdf-loading" size={22} />}
-            <canvas ref={canvas} aria-label={`PDF page ${page}`} />
+            <canvas ref={canvas} aria-label={`PDF page ${pageNumber ?? page}`} />
           </div>
           {!compact && doc && (
             <div className="pdf-controls">

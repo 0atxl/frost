@@ -19,6 +19,8 @@ import type {
 } from "../../shared/collections";
 import type { FolderWatchEvent } from "../../shared/folder-watch";
 import type { ArchiveListing } from "../../shared/archives";
+import type { ConversionRequest, ConversionResult } from "../../shared/conversion";
+import type { CopyEditorInfo, ImageEdit, PageEdit, TextSaveResult, TextSnapshot } from "../../shared/editing";
 import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS, MAX_SCREENSHOT_BYTES } from "../../shared/request-limits";
 export type OnProgress = (progress: OperationProgress, measuredAt: number) => void;
 let token = "";
@@ -302,6 +304,16 @@ export const api = {
   },
   mkdir: (parent: string, name: string) =>
     post<FileEntry>("/api/folders", { parent, name }),
+  convert: (data: ConversionRequest, signal: AbortSignal) =>
+    post<ConversionResult>("/api/convert", data, signal),
+  copyEditor: (path: string, signal: AbortSignal) =>
+    request<CopyEditorInfo>(`/api/edit-copy?${new URLSearchParams({ path })}`, { signal }),
+  saveEditedCopy: (path: string, version: string, edits: ImageEdit | PageEdit[], signal: AbortSignal) =>
+    post<{ name: string; path: string }>("/api/edit-copy", { path, version, edits }, signal),
+  textEditor: (path: string, signal: AbortSignal) =>
+    request<TextSnapshot>(`/api/edit-text?${new URLSearchParams({ path })}`, { signal }),
+  saveText: (path: string, version: string, text: string, signal: AbortSignal) =>
+    post<TextSaveResult>("/api/edit-text", { path, version, text }, signal),
   async saveScreenshot(parent: string, png: Blob) {
     if (png.size > MAX_SCREENSHOT_BYTES)
       throw new Error("Screenshots must be 32 MiB or smaller.");

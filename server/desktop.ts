@@ -15,6 +15,10 @@ export function desktop<T>(
       [fileURLToPath(new URL("./desktop.py", import.meta.url))],
       { timeout: 120_000, maxBuffer: 16 * 1024 * 1024 },
       (error, stdout) => {
+        if (command === "edit-text" && "text" in data && (error?.signal || error?.killed)) {
+          reject(new FileError("The save was interrupted. Your draft is still open. Check the file before retrying or choose Download draft."));
+          return;
+        }
         try {
           const response = JSON.parse(stdout);
           if (response.error) reject(new FileError(response.error));

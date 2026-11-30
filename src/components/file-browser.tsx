@@ -25,11 +25,13 @@ import {
   Check,
   Copy,
   ExternalLink,
+  FileOutput,
   SquareArrowOutUpRight,
   FolderOpen,
   HardDrive,
   Link2,
   Scissors,
+  Eraser,
   Pencil,
   ScanEye,
   Trash2,
@@ -68,6 +70,8 @@ export type FileAction =
   | "add-to-collection"
   | "add-to-shelf"
   | "compress"
+  | "convert"
+  | "remove-metadata"
   | "extract"
   | "pin"
   | "new-tab"
@@ -102,10 +106,11 @@ const actions: {
   { id: "trash", label: "Move to Trash", icon: Trash2, shortcut: "Del" },
 ];
 export function fileActionsFor(
-  file: FileEntry | undefined,
-  count: number,
+  selection: FileEntry[],
   contextEntries?: FileEntry[],
 ) {
+  const [file] = selection;
+  const count = selection.length;
   const available = actions.filter((action) =>
     action.id === "open" || action.id === "new-tab" || action.id === "pin" || action.id === "space-usage"
       ? count === 1 && file?.kind === "folder"
@@ -117,6 +122,11 @@ export function fileActionsFor(
           ? count === 1
           : true,
   );
+  const hasImage = selection.some((entry) => entry.kind === "image");
+  if (hasImage || selection.some((entry) => entry.kind === "pdf"))
+    available.push({ id: "convert", label: "Convert…", icon: FileOutput });
+  if (hasImage)
+    available.push({ id: "remove-metadata", label: "Remove metadata…", icon: Eraser });
   if (contextEntries && file && count > 0) {
     available.push({ id: "compress", label: "Compress to ZIP", icon: Archive });
     const stem =
@@ -142,7 +152,7 @@ export function fileActionDisabled(
     return files.some((file) => !file.accessible || file.isSymlink);
   if (action === "add-to-collection" || action === "add-to-shelf")
     return !files.some((file) => file.kind !== "folder");
-  if (busy && ["rename", "copy", "cut", "move", "trash", "compress", "extract"].includes(action))
+  if (busy && ["rename", "copy", "cut", "move", "trash", "compress", "extract", "convert", "remove-metadata"].includes(action))
     return true;
   if (action === "compress" || action === "extract")
     return (
@@ -494,7 +504,7 @@ function FileBrowserContents({
   const dirty = useRef(false);
   const [contextFiles, setContextFiles] = useState<FileEntry[]>([]);
   const contextActions = useMemo(
-    () => fileActionsFor(contextFiles[0], contextFiles.length, directoryEntries),
+    () => fileActionsFor(contextFiles, directoryEntries),
     [contextFiles, directoryEntries],
   );
   const drag = useRef<{

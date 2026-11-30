@@ -10,7 +10,7 @@ import path from "node:path";
 import os from "node:os";
 import { timingSafeEqual } from "node:crypto";
 import mime from "mime-types";
-import { FileSystem, FileError, errorMessage } from "./filesystem.js";
+import { classify, FileSystem, FileError, errorMessage } from "./filesystem.js";
 import { AppLock } from "./auth.js";
 import { Thumbnails } from "./thumbnails.js";
 import { DesktopFiles, desktop } from "./desktop.js";
@@ -27,6 +27,10 @@ import type { CollectionEvent, CollectionFilterEvent } from "../shared/collectio
 import type { DeletionTarget, Session } from "../shared/types.js";
 import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS, MAX_SCREENSHOT_BYTES } from "../shared/request-limits.js";
 import { saveScreenshot } from "./transfer.js";
+import { convertFiles } from "./conversion.js";
+import { isImageFormat } from "../shared/conversion.js";
+import { copyEditorInfo, saveEditedCopy } from "./copy-editor.js";
+import { editableText, MAX_TEXT_EDIT_BYTES } from "../shared/editing.js";
 
 export interface AppOptions {
   root: string;
@@ -42,14 +46,14 @@ const json = (res: ServerResponse, body: unknown, status = 200) => {
   });
   res.end(JSON.stringify(body));
 };
-async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function body(req: IncomingMessage, limit = MAX_JSON_BODY_BYTES): Promise<Record<string, unknown>> {
   if (!req.headers["content-type"]?.startsWith("application/json"))
     throw new FileError("Use application/json for file operations.", 415);
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > MAX_JSON_BODY_BYTES)
+    if (size > limit)
       throw new FileError("Too many items in one request.", 413);
     chunks.push(Buffer.from(chunk));
   }
@@ -164,6 +168,22 @@ export async function createApp(options: AppOptions) {
   let listJobs = 0;
   let collectionJobs = 0;
   let screenshotJobs = 0;
+  let conversionJobs = 0;
+  async function conversionJob<T>(work: () => Promise<T>) {
+    if (conversionJobs >= 4) throw new FileError("Other files are still processing. Try again shortly.", 429);
+    conversionJobs++;
+    try { return await work(); }
+    finally { conversionJobs--; }
+  }
+  async function textEditor(input: string, authorize: () => void, changes?: { version: string; text: string }) {
+    const source = await files.regularFile(input);
+    if (source !== files.expand(input) || !editableText(classify(path.basename(source), false)))
+      throw new FileError("Open a plain text or Markdown file directly to edit it.");
+    if (!await files.writable(source) || !await files.writable(path.dirname(source)))
+      throw new FileError("This file or its folder is read-only.", 403);
+    authorize();
+    return desktop("edit-text", { path: source, limit: MAX_TEXT_EDIT_BYTES, ...changes });
+  }
   let archivePreviews = 0;
   const server = createServer(async (req, res) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -360,6 +380,13 @@ export async function createApp(options: AppOptions) {
           json(res, text);
           return;
         }
+        if (req.method === "GET" && (url.pathname === "/api/edit-copy" || url.pathname === "/api/edit-text")) {
+          const info = await conversionJob(() => url.pathname === "/api/edit-copy"
+            ? copyEditorInfo(files, input) : textEditor(input, authorize));
+          authorize();
+          json(res, info);
+          return;
+        }
         if (req.method === "GET" && url.pathname === "/api/archive-preview") {
           if (res.destroyed) return;
           if (archivePreviews >= 3)
@@ -548,7 +575,36 @@ export async function createApp(options: AppOptions) {
             }
             return;
           }
-          const data = await body(req);
+          const data = await body(req, url.pathname === "/api/edit-text" ? MAX_TEXT_EDIT_BYTES * 6 + MAX_JSON_BODY_BYTES : MAX_JSON_BODY_BYTES);
+          if (url.pathname === "/api/edit-text") {
+            const input = string(data.path), version = string(data.version), text = string(data.text);
+            if (!/^[0-9a-f]{64}$/.test(version) || Buffer.byteLength(text) > MAX_TEXT_EDIT_BYTES)
+              throw new FileError("Save a loaded text file of 1 MiB or smaller.");
+            const result = await files.exclusive(() => textEditor(input, authorize, { version, text }));
+            authorize();
+            json(res, result);
+            return;
+          }
+          const active = () => {
+            authorize();
+            if (res.destroyed) throw new FileError("The request closed.");
+          };
+          if (url.pathname === "/api/edit-copy") {
+            const copy = await conversionJob(() => saveEditedCopy(files, string(data.path), string(data.version), data.edits, active));
+            active();
+            json(res, copy, 201);
+            return;
+          }
+          if (url.pathname === "/api/convert") {
+            const target = data.target;
+            if (!isImageFormat(target) && target !== "clean" && target !== "pdf" && target !== "docx")
+              throw new FileError("Choose a supported conversion target.");
+            const inputs = paths(data.paths);
+            const result = await conversionJob(() => convertFiles(files, inputs, target, active));
+            active();
+            json(res, result);
+            return;
+          }
           if (url.pathname === "/api/collections") {
             switch (data.action) {
               case "create":

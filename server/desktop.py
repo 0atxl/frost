@@ -86,6 +86,9 @@ def devices():
 
 def run(data):
     command = data["command"]
+    if command == "edit-text":
+        from text_editor import edit_text
+        return edit_text(data)
     if command == "devices":
         return devices()
     if command == "list-trash":

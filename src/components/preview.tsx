@@ -6,9 +6,11 @@ import {
   Link2,
   LoaderCircle,
   Maximize2,
+  Pencil,
   X,
 } from "lucide-react";
 import type { FileEntry } from "../../shared/types";
+import { editableText } from "../../shared/editing";
 import { extractionStem } from "../../shared/archives";
 import { fileUrl } from "@/lib/api";
 import { fileType, formatDate, formatSize } from "@/lib/utils";
@@ -157,6 +159,7 @@ export function Preview({
   hasNext = false,
   onMediaSize,
   onDetailsChange,
+  onEdit,
   allowOpenWith = true,
   selectionCount = 0,
   folder,
@@ -177,6 +180,7 @@ export function Preview({
   hasNext?: boolean;
   onMediaSize?: (width: number, height: number) => void;
   onDetailsChange?: (open: boolean) => void;
+  onEdit?: (file: FileEntry) => void;
   allowOpenWith?: boolean;
 }) {
   const [details, setDetails] = useState(false);
@@ -215,6 +219,11 @@ export function Preview({
               </Button>
             </Tip>
             <span className="toolbar-divider" />
+            {file && onEdit && file.accessible && (file.kind === "image" || file.kind === "pdf" || (editableText(file) && !file.isSymlink)) && (
+              <Tip label={file.writable ? "Edit file" : "Read-only folder"}>
+                <Button size="icon" data-edit-file aria-label="Edit file" disabled={!file.writable} onClick={() => onEdit(file)}><Pencil /></Button>
+              </Tip>
+            )}
             <Tip label="File information">
               <Button
                 size="icon"
