@@ -88,9 +88,9 @@ interface Snapshot {
   hash?: Buffer;
 }
 
-function numbered(name: string, directory: boolean, index: number) {
+function numbered(name: string, directory: boolean, index: number, stemSuffix = "") {
   const ext = directory ? "" : path.extname(name);
-  const suffix = (index === 1 ? "" : ` (${index})`) + ext;
+  const suffix = stemSuffix + (index === 1 ? "" : ` (${index})`) + ext;
   let stem = name.slice(0, name.length - ext.length);
   while (stem && Buffer.byteLength(stem + suffix) > 255)
     stem = Array.from(stem).slice(0, -1).join("");
@@ -566,10 +566,10 @@ async function writeNamedCopy(dest: Entry, data: Buffer) {
   }
 }
 
-async function publishCopy(files: FileSystem, parent: Pinned, baseName: string, authorize: () => void,
+async function publishCopy(files: FileSystem, parent: Pinned, baseName: string, stemSuffix: string, authorize: () => void,
   publish: (dest: Entry) => Promise<void>) {
   for (let index = 1; ; index++) {
-    const name = numbered(baseName, false, index);
+    const name = numbered(baseName, false, index, stemSuffix);
     const dest = { parent, name };
     const target = location(dest);
     if (target === files.dataDir) continue;
@@ -585,7 +585,7 @@ async function publishCopy(files: FileSystem, parent: Pinned, baseName: string, 
 }
 
 export function saveGeneratedCopy(files: FileSystem, parent: string, authorize: () => void,
-  generate: () => Promise<{ name: string; data: Buffer }>) {
+  generate: () => Promise<{ name: string; data: Buffer; stemSuffix?: string }>) {
   return files.exclusive(async () => {
     authorize();
     const directory = await files.resolve(parent);
@@ -594,8 +594,9 @@ export function saveGeneratedCopy(files: FileSystem, parent: string, authorize: 
     return withFolder(directory, async (dest) => {
       await checkBinding(dest);
       authorize();
-      const { name, data } = await generate();
-      if (!name || name === "." || name === ".." || path.basename(name) !== name || name.includes("\0"))
+      const { name, data, stemSuffix = "" } = await generate();
+      if (!name || name === "." || name === ".." || path.basename(name) !== name || name.includes("\0") ||
+          stemSuffix.includes("/") || stemSuffix.includes("\0"))
         throw new FileError("Invalid output filename.");
       await checkBinding(dest);
       authorize();
@@ -606,13 +607,13 @@ export function saveGeneratedCopy(files: FileSystem, parent: string, authorize: 
         temporary = await fs.open(fdPath(dest.handle), 0o20000000 | constants.O_DIRECTORY | constants.O_WRONLY, 0o600);
       } catch (error) {
         if (!["EOPNOTSUPP", "ENOTSUP", "EISDIR", "EINVAL", "ENOSYS"].includes(codeOf(error) ?? "")) throw error;
-        return publishCopy(files, dest, name, authorize, (entry) => writeNamedCopy(entry, data));
+        return publishCopy(files, dest, name, stemSuffix, authorize, (entry) => writeNamedCopy(entry, data));
       }
       return withHandle(temporary, async (file) => {
         await file.writeFile(data);
         const renames = startRenames(file.fd);
         try {
-          return await publishCopy(files, dest, name, authorize, renames.link);
+          return await publishCopy(files, dest, name, stemSuffix, authorize, renames.link);
         } finally {
           renames.close();
         }

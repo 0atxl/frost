@@ -44,6 +44,9 @@ export function deletionIdentity(stat: BigIntStats) {
       (!stat.isFile() && !stat.isDirectory() && !stat.isSymbolicLink())) return;
   return `${stat.dev}:${stat.ino}:${stat.birthtimeNs || stat.ctimeNs}`;
 }
+export function fileETag(stat: BigIntStats) {
+  return `"${stat.dev}:${stat.ino}:${stat.ctimeNs}:${stat.size}"`;
+}
 const codeExtensions = new Set([
   "js",
   "jsx",
@@ -337,6 +340,19 @@ export class FileSystem {
     if (!(await fs.stat(file)).isFile())
       throw new FileError("Only regular files can be opened.");
     return file;
+  }
+  async openRegularFile(input: string) {
+    const file = await this.regularFile(input);
+    const handle = await fs.open(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      const stat = await handle.stat({ bigint: true });
+      if (!stat.isFile() || await fs.readlink(`/proc/self/fd/${handle.fd}`) !== file)
+        throw new FileError("The selected file changed. Select it again.");
+      return { file, handle, stat };
+    } catch (error) {
+      await handle.close();
+      throw error;
+    }
   }
   exclusive<T>(fn: () => Promise<T>, control?: OperationControl): Promise<T> {
     let started = false;

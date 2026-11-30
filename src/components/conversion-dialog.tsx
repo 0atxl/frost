@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
-import { imageFormats, type ConversionRequest, type ConversionResult, type ConversionTarget } from "../../shared/conversion";
+import { imageFormats, type ConversionRequest, type ConversionResult } from "../../shared/conversion";
 import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS } from "../../shared/request-limits";
 import type { FileEntry } from "../../shared/types";
 import { api } from "@/lib/api";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
-import { FormatField, formatLabels, movePage, PageOrder } from "./conversion-controls";
+import { FormatField, formatLabels, movePage, PageOrder, type DialogTarget } from "./conversion-controls";
+import { PdfImageExport } from "./pdf-image-export";
 const basename = (path: string) => path.slice(path.lastIndexOf("/") + 1);
 
 function selectionLimitError(data: ConversionRequest) {
@@ -16,24 +17,30 @@ function selectionLimitError(data: ConversionRequest) {
   return "";
 }
 
-function CopyResults({ result }: { result: ConversionResult }) {
+function CopyResults({ result, pageImages }: { result: ConversionResult; pageImages: boolean }) {
+  const [offset, setOffset] = useState(0);
+  const copies = pageImages ? result.copies.slice(offset, offset + 50) : result.copies;
   return (
     <div className="conversion-results">
       {result.errors.length > 0 && <section>
-        <h3>Failed files</h3>
+        <h3>{pageImages ? "Export stopped" : "Failed files"}</h3>
         <ul>{result.errors.map(({ path, message }) => (
           <li key={path}><strong title={path}>{basename(path)}</strong><p>{message}</p></li>
         ))}</ul>
       </section>}
       {result.copies.length > 0 && <section>
-        <h3>Saved copies</h3>
-        <ul>{result.copies.map(({ path, sources, warning }) => (
+        <h3>{pageImages ? "Saved images" : "Saved copies"}</h3>
+        <ul>{copies.map(({ path, sources, warning }) => (
           <li key={path}>
             <strong title={path}>{basename(path)}</strong>
-            <p>From {sources.map(basename).join(", ")}</p>
+            {!pageImages && <p>From {sources.map(basename).join(", ")}</p>}
             {warning && <p>{warning}</p>}
           </li>
         ))}</ul>
+        {pageImages && result.copies.length > 50 && <div className="dialog-actions">
+          <Button disabled={!offset} onClick={() => setOffset(offset - 50)}>Previous 50</Button>
+          <Button disabled={offset + 50 >= result.copies.length} onClick={() => setOffset(offset + 50)}>Next 50</Button>
+        </div>}
       </section>}
     </div>
   );
@@ -48,22 +55,24 @@ export function ConversionDialog({ files, clean, readOnly, refresh, close }: {
 }) {
   const images = files.filter((file) => file.kind === "image").length;
   const pdfs = files.filter((file) => file.kind === "pdf").length;
-  const targets: ConversionTarget[] = [];
+  const targets: DialogTarget[] = [];
   if (images) targets.push(...imageFormats);
   if (images === files.length) targets.push("pdf");
   if (pdfs) targets.push("docx");
-  const [target, setTarget] = useState<ConversionTarget>(clean ? "clean" : targets[0]);
+  if (files.length === 1 && pdfs === 1) targets.push("page-images");
+  const [target, setTarget] = useState<DialogTarget>(clean ? "clean" : targets[0]);
+  const [requestedPages, setRequestedPages] = useState(0);
   const [order, setOrder] = useState(files);
   const [result, setResult] = useState<ConversionResult | null>(null);
   const [error, setError] = useState("");
   const [running, setRunning] = useState(false);
   const request = useRef<AbortController | null>(null);
   useEffect(() => () => request.current?.abort(), []);
-  const data = { paths: order.map((file) => file.path), target };
-  const limitError = selectionLimitError(data);
+  const data = target === "page-images" ? null : { paths: order.map((file) => file.path), target };
+  const limitError = data ? selectionLimitError(data) : "";
 
   async function save() {
-    if (request.current || readOnly || limitError) return;
+    if (!data || request.current || readOnly || limitError) return;
     const controller = new AbortController();
     request.current = controller;
     setRunning(true);
@@ -91,7 +100,9 @@ export function ConversionDialog({ files, clean, readOnly, refresh, close }: {
         : `Re-encode each image as a ${formatLabels[target]} copy beside its source.` +
           (target === "jpeg" ? " Transparent areas become white." : "");
   const copies = result?.copies.length ?? 0;
-  const summary = copies === 1 ? "Saved 1 copy." : `Saved ${copies} copies.`;
+  const summary = target === "page-images"
+    ? `Saved ${copies} of ${requestedPages} ${requestedPages === 1 ? "image" : "images"}.`
+    : copies === 1 ? "Saved 1 copy." : `Saved ${copies} copies.`;
   return (
     <Dialog open onOpenChange={(open) => { if (!open && !running) close(); }}>
       <DialogContent className="conversion-dialog" showCloseButton={!running}>
@@ -100,8 +111,14 @@ export function ConversionDialog({ files, clean, readOnly, refresh, close }: {
           {result ? summary + (clean && copies ? " Each copy was re-encoded." : "") :
             files.length === 1 ? files[0].name : `${files.length} files selected`}
         </DialogDescription>
-        {result ? <CopyResults result={result} /> : <>
-          {!clean && <FormatField label="Convert to" formats={targets} value={target} change={setTarget} disabled={running} />}
+        {!result && !clean && <FormatField label="Convert to" formats={targets} value={target} change={setTarget} disabled={running} />}
+        {result ? <CopyResults result={result} pageImages={target === "page-images"} /> :
+          target === "page-images" ? <PdfImageExport file={files[0]} readOnly={readOnly} running={running}
+            setRunning={setRunning} close={close} finish={(reply, count) => {
+              setRequestedPages(count);
+              setResult(reply);
+              refresh();
+            }} /> : <>
           <p className="conversion-note">{description}</p>
           {count < files.length && (
             <p className="conversion-note">
@@ -115,14 +132,14 @@ export function ConversionDialog({ files, clean, readOnly, refresh, close }: {
           {readOnly && <p role="alert" className="form-error">This folder is read-only. Choose files in a writable folder.</p>}
           {error && <p role="alert" className="form-error">{error}</p>}
         </>}
-        <div className="dialog-actions">
+        {(result || target !== "page-images") && <div className="dialog-actions">
           {result ? <Button variant="default" onClick={close}>Done</Button> : <>
             <Button variant="outline" disabled={running} onClick={close}>Cancel</Button>
             <Button variant="default" disabled={readOnly || running || !!limitError} onClick={() => void save()}>
               {running ? "Saving…" : target === "pdf" ? "Save PDF" : files.length === 1 ? "Save copy" : "Save copies"}
             </Button>
           </>}
-        </div>
+        </div>}
       </DialogContent>
     </Dialog>
   );

@@ -10,7 +10,7 @@ import path from "node:path";
 import os from "node:os";
 import { timingSafeEqual } from "node:crypto";
 import mime from "mime-types";
-import { classify, FileSystem, FileError, errorMessage } from "./filesystem.js";
+import { classify, FileSystem, FileError, errorMessage, fileETag } from "./filesystem.js";
 import { AppLock } from "./auth.js";
 import { Thumbnails } from "./thumbnails.js";
 import { DesktopFiles, desktop } from "./desktop.js";
@@ -27,8 +27,8 @@ import type { CollectionEvent, CollectionFilterEvent } from "../shared/collectio
 import type { DeletionTarget, Session } from "../shared/types.js";
 import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS, MAX_SCREENSHOT_BYTES } from "../shared/request-limits.js";
 import { saveScreenshot } from "./transfer.js";
-import { convertFiles } from "./conversion.js";
-import { isImageFormat } from "../shared/conversion.js";
+import { convertFiles, savePdfPageImage } from "./conversion.js";
+import { isImageFormat, MAX_PDF_PAGE_BYTES, pdfImageResolutions, type PdfPageImageRequest } from "../shared/conversion.js";
 import { copyEditorInfo, saveEditedCopy } from "./copy-editor.js";
 import { editableText, MAX_TEXT_EDIT_BYTES } from "../shared/editing.js";
 
@@ -69,24 +69,27 @@ async function body(req: IncomingMessage, limit = MAX_JSON_BODY_BYTES): Promise<
 const pngHeader = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
 const pngEnd = Buffer.from("0000000049454e44ae426082", "hex");
 
-async function screenshotBody(req: IncomingMessage) {
-  if (req.headers["content-type"] !== "image/png")
-    throw new FileError("Paste a PNG image.", 415);
-  const tooLarge = new FileError("Screenshots must be 32 MiB or smaller.", 413);
-  if (Number(req.headers["content-length"]) > MAX_SCREENSHOT_BYTES)
+async function binaryBody(req: IncomingMessage, limit: number, tooLarge: FileError) {
+  if (Number(req.headers["content-length"]) > limit)
     throw tooLarge;
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > MAX_SCREENSHOT_BYTES) {
+    if (size > limit) {
       req.resume();
       throw tooLarge;
     }
     chunks.push(chunk);
   }
-  const png = Buffer.concat(chunks, size);
-  if (size <= 45 || !png.subarray(0, pngHeader.length).equals(pngHeader) ||
+  return Buffer.concat(chunks, size);
+}
+
+async function screenshotBody(req: IncomingMessage) {
+  if (req.headers["content-type"] !== "image/png")
+    throw new FileError("Paste a PNG image.", 415);
+  const png = await binaryBody(req, MAX_SCREENSHOT_BYTES, new FileError("Screenshots must be 32 MiB or smaller.", 413));
+  if (png.length <= 45 || !png.subarray(0, pngHeader.length).equals(pngHeader) ||
       !png.subarray(-pngEnd.length).equals(pngEnd))
     throw new FileError("The clipboard did not contain a valid PNG.");
   return png;
@@ -96,6 +99,15 @@ function string(value: unknown): string {
   if (typeof value !== "string")
     throw new FileError("Missing file path or name.");
   return value;
+}
+function pdfPageRequest(params: URLSearchParams, version: string | undefined): PdfPageImageRequest {
+  const path = string(params.get("path"));
+  const page = Number(params.get("page")), dpi = Number(params.get("dpi")), format = params.get("format");
+  if (!version || classify(path, false).kind !== "pdf" || !Number.isSafeInteger(page) || page < 1)
+    throw new FileError("Choose a PDF and a valid page number.");
+  if ((format !== "png" && format !== "jpeg") || !pdfImageResolutions.some((value) => value === dpi))
+    throw new FileError("Choose a supported image format and resolution.");
+  return { path, page, dpi, format, version };
 }
 function paths(value: unknown): string[] {
   if (
@@ -491,16 +503,15 @@ export async function createApp(options: AppOptions) {
           (req.method === "GET" || req.method === "HEAD") &&
           url.pathname === "/api/file"
         ) {
-          const file = await files.regularFile(input);
-          const handle = await fs.open(
-            file,
-            fs.constants.O_RDONLY | fs.constants.O_NONBLOCK,
-          );
+          const { file, handle, stat } = await files.openRegularFile(input);
           try {
             if (!lock.get(cookie)) throw new FileError("Frost is locked.", 401);
-            const stat = await handle.stat();
-            if (!stat.isFile())
-              throw new FileError("Only regular files can be opened.");
+            const version = fileETag(stat);
+            const expected = req.headers["if-match"];
+            if (expected && expected !== "*" && !expected.split(",").some((tag) => tag.trim() === version))
+              throw new FileError("The file changed. Reopen it to continue.", 412);
+            res.setHeader("ETag", version);
+            const size = Number(stat.size);
             const type = mime.lookup(file) || "application/octet-stream";
             const inline =
               /^(image\/|audio\/|video\/|application\/pdf$)/.test(type) &&
@@ -519,13 +530,13 @@ export async function createApp(options: AppOptions) {
             res.setHeader("Accept-Ranges", "bytes");
             let range;
             try {
-              range = byteRange(req.headers.range, stat.size);
+              range = byteRange(req.headers.range, size);
             } catch (error) {
               res.setHeader("Content-Range", `bytes */${stat.size}`);
               throw error;
             }
             const start = range?.start ?? 0,
-              end = range?.end ?? stat.size - 1;
+              end = range?.end ?? size - 1;
             if (range)
               res.setHeader(
                 "Content-Range",
@@ -533,10 +544,10 @@ export async function createApp(options: AppOptions) {
               );
             res.setHeader(
               "Content-Length",
-              range ? end - start + 1 : stat.size,
+              range ? end - start + 1 : size,
             );
             res.statusCode = range ? 206 : 200;
-            if (req.method === "HEAD" || stat.size === 0) {
+            if (req.method === "HEAD" || size === 0) {
               await handle.close();
               res.end();
               return;
@@ -562,6 +573,21 @@ export async function createApp(options: AppOptions) {
           return;
         }
         if (req.method === "POST") {
+          const active = () => {
+            authorize();
+            if (res.destroyed) throw new FileError("The request closed.");
+          };
+          if (url.pathname === "/api/pdf-page-image") {
+            if (req.headers["content-type"] !== "image/png") throw new FileError("Send a rendered PNG page.", 415);
+            const page = pdfPageRequest(url.searchParams, req.headers["if-match"]);
+            const copy = await conversionJob(async () => {
+              const png = await binaryBody(req, MAX_PDF_PAGE_BYTES, new FileError("This page is too large. Choose a lower resolution.", 413));
+              return savePdfPageImage(files, page, png, active);
+            });
+            active();
+            json(res, copy, 201);
+            return;
+          }
           if (url.pathname === "/api/screenshot") {
             const parent = string(url.searchParams.get("parent"));
             if (screenshotJobs >= 4)
@@ -585,10 +611,6 @@ export async function createApp(options: AppOptions) {
             json(res, result);
             return;
           }
-          const active = () => {
-            authorize();
-            if (res.destroyed) throw new FileError("The request closed.");
-          };
           if (url.pathname === "/api/edit-copy") {
             const copy = await conversionJob(() => saveEditedCopy(files, string(data.path), string(data.version), data.edits, active));
             active();

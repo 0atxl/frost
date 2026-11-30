@@ -3,11 +3,13 @@ import { ArrowDown, ArrowUp } from "lucide-react";
 import type { ConversionTarget } from "../../shared/conversion";
 import { Button } from "./ui/button";
 
-export const formatLabels: Record<ConversionTarget, string> = {
+export type DialogTarget = ConversionTarget | "page-images";
+export const formatLabels: Record<DialogTarget, string> = {
   jpeg: "JPEG", png: "PNG", webp: "WebP", pdf: "PDF", docx: "Word (.docx)", clean: "Remove metadata",
+  "page-images": "PDF pages as images",
 };
 
-export function FormatField<T extends ConversionTarget>({ label, formats, value, change, disabled }: {
+export function FormatField<T extends DialogTarget>({ label, formats, value, change, disabled }: {
   label: string; formats: readonly T[]; value: T; change: (value: T) => void; disabled?: boolean;
 }) {
   return <label className="dialog-field">{label}

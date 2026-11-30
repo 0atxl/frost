@@ -1,23 +1,17 @@
-import { constants } from "node:fs";
-import { open, readlink } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
-import { isImageFormat, type ConversionResult, type ConversionTarget, type ImageFormat } from "../shared/conversion.js";
+import { isImageFormat, MAX_CONVERSION_SOURCE_BYTES, MAX_PDF_PAGE_PIXELS,
+  type ConversionResult, type ConversionTarget, type ImageFormat, type PdfPageImageRequest } from "../shared/conversion.js";
 import { imagePdf, editableWord, PdfPageErrors } from "./document-conversion.js";
-import { classify, errorMessage, FileError, type FileSystem } from "./filesystem.js";
+import { classify, errorMessage, FileError, fileETag, type FileSystem } from "./filesystem.js";
 import { saveGeneratedCopy } from "./transfer.js";
 
-const maxSourceBytes = 100 * 1024 * 1024;
 const pngSignature = Buffer.from("89504e470d0a1a0a", "hex");
 
 export async function readSource(files: FileSystem, input: string) {
-  const source = await files.regularFile(input);
-  const handle = await open(source, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const { handle, stat } = await files.openRegularFile(input);
   try {
-    const stat = await handle.stat({ bigint: true });
-    if (!stat.isFile() || await readlink(`/proc/self/fd/${handle.fd}`) !== source)
-      throw new FileError("The selected file changed. Select it again.");
-    if (stat.size > maxSourceBytes) throw new FileError("Choose a file of 100 MiB or smaller.");
+    if (stat.size > MAX_CONVERSION_SOURCE_BYTES) throw new FileError("Choose a file of 100 MiB or smaller.");
     const data = Buffer.allocUnsafe(Number(stat.size));
     let offset = 0;
     while (offset < data.length) {
@@ -68,6 +62,24 @@ export function imageEncoder(image: sharp.Sharp, format: ImageFormat, clean = fa
   if (format === "jpeg") return image.flatten({ background: "white" }).jpeg({ quality: 92, chromaSubsampling: "4:4:4" });
   if (format === "webp") return image.webp(clean ? { lossless: true } : { quality: 90 });
   return image.png();
+}
+
+export function savePdfPageImage(files: FileSystem, request: PdfPageImageRequest, png: Buffer, authorize: () => void) {
+  const { version, page, format, dpi } = request;
+  const source = files.expand(request.path);
+  return saveGeneratedCopy(files, path.dirname(source), authorize, async () => {
+    const { handle, stat } = await files.openRegularFile(source);
+    try {
+      if (version !== fileETag(stat)) throw new FileError("The PDF changed. Reopen Convert to use the current file.", 409);
+    } finally {
+      await handle.close();
+    }
+    if (!png.subarray(0, 8).equals(pngSignature)) throw new FileError("This page is not a PNG image.");
+    const image = sharp(png, { limitInputPixels: MAX_PDF_PAGE_PIXELS });
+    const data = await imageEncoder(image, format).withDensity(dpi).toBuffer();
+    const ext = format === "jpeg" ? "jpg" : "png";
+    return { name: path.parse(source).name + "." + ext, stemSuffix: " - page " + String(page).padStart(3, "0"), data };
+  });
 }
 
 async function encodeImage(files: FileSystem, source: string, target: ImageFormat | "clean") {

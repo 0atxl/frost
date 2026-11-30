@@ -19,7 +19,7 @@ import type {
 } from "../../shared/collections";
 import type { FolderWatchEvent } from "../../shared/folder-watch";
 import type { ArchiveListing } from "../../shared/archives";
-import type { ConversionRequest, ConversionResult } from "../../shared/conversion";
+import type { ConversionRequest, ConversionResult, PdfPageImageRequest } from "../../shared/conversion";
 import type { CopyEditorInfo, ImageEdit, PageEdit, TextSaveResult, TextSnapshot } from "../../shared/editing";
 import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS, MAX_SCREENSHOT_BYTES } from "../../shared/request-limits";
 export type OnProgress = (progress: OperationProgress, measuredAt: number) => void;
@@ -306,6 +306,12 @@ export const api = {
     post<FileEntry>("/api/folders", { parent, name }),
   convert: (data: ConversionRequest, signal: AbortSignal) =>
     post<ConversionResult>("/api/convert", data, signal),
+  savePdfPageImage({ path, version, page, format, dpi }: PdfPageImageRequest, png: Blob, signal: AbortSignal) {
+    const params = new URLSearchParams({ path, page: String(page), format, dpi: String(dpi) });
+    return request<{ path: string; name: string }>(`/api/pdf-page-image?${params}`, {
+      method: "POST", headers: { "Content-Type": "image/png", "If-Match": version }, body: png, signal,
+    });
+  },
   copyEditor: (path: string, signal: AbortSignal) =>
     request<CopyEditorInfo>(`/api/edit-copy?${new URLSearchParams({ path })}`, { signal }),
   saveEditedCopy: (path: string, version: string, edits: ImageEdit | PageEdit[], signal: AbortSignal) =>
