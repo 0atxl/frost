@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import { constants, type BigIntStats } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import path from "node:path";
 import { FileError, type FileSystem, errorMessage, readMounts, within } from "./filesystem.js";
 import type { OperationControl } from "./operation-control.js";
@@ -584,8 +584,24 @@ async function publishCopy(files: FileSystem, parent: Pinned, baseName: string, 
   }
 }
 
+async function publishStagedCopy(parent: Pinned, publish: (file: fs.FileHandle) => Promise<{ name: string; path: string }>) {
+  const stage = { parent, name: `.frost-convert-${randomUUID()}` };
+  const file = await fs.open(anchored(stage), "wx", 0o600);
+  // The name can be replaced even while the descriptor is open. Publish by
+  // descriptor and report the staging path instead of unlinking it by name.
+  const warning = `Frost skipped cleanup at ${location(stage)}. Inspect this path before removing anything.`;
+  try {
+    const saved = await withHandle(file, publish);
+    return { ...saved, warning };
+  } catch (error) {
+    throw new FileError(`${errorMessage(error)} ${warning}`);
+  }
+}
+
 export function saveGeneratedCopy(files: FileSystem, parent: string, authorize: () => void,
-  generate: () => Promise<{ name: string; data: Buffer; stemSuffix?: string }>) {
+  generate: () => Promise<{ name: string; data: Buffer; stemSuffix?: string; atomic?: boolean }>): Promise<{
+    name: string; path: string; warning?: string;
+  }> {
   return files.exclusive(async () => {
     authorize();
     const directory = await files.resolve(parent);
@@ -594,12 +610,22 @@ export function saveGeneratedCopy(files: FileSystem, parent: string, authorize: 
     return withFolder(directory, async (dest) => {
       await checkBinding(dest);
       authorize();
-      const { name, data, stemSuffix = "" } = await generate();
+      const { name, data, stemSuffix = "", atomic } = await generate();
       if (!name || name === "." || name === ".." || path.basename(name) !== name || name.includes("\0") ||
           stemSuffix.includes("/") || stemSuffix.includes("\0"))
         throw new FileError("Invalid output filename.");
       await checkBinding(dest);
       authorize();
+      const publish = async (file: fs.FileHandle) => {
+        await file.writeFile(data);
+        if (atomic) await file.sync();
+        const renames = startRenames(file.fd);
+        try {
+          return await publishCopy(files, dest, name, stemSuffix, authorize, renames.link);
+        } finally {
+          renames.close();
+        }
+      };
       // Linux O_TMPFILE stages on the destination mount without a name that
       // cleanup could accidentally remove after another process replaces it.
       let temporary: fs.FileHandle;
@@ -607,17 +633,10 @@ export function saveGeneratedCopy(files: FileSystem, parent: string, authorize: 
         temporary = await fs.open(fdPath(dest.handle), 0o20000000 | constants.O_DIRECTORY | constants.O_WRONLY, 0o600);
       } catch (error) {
         if (!["EOPNOTSUPP", "ENOTSUP", "EISDIR", "EINVAL", "ENOSYS"].includes(codeOf(error) ?? "")) throw error;
+        if (atomic) return publishStagedCopy(dest, publish);
         return publishCopy(files, dest, name, stemSuffix, authorize, (entry) => writeNamedCopy(entry, data));
       }
-      return withHandle(temporary, async (file) => {
-        await file.writeFile(data);
-        const renames = startRenames(file.fd);
-        try {
-          return await publishCopy(files, dest, name, stemSuffix, authorize, renames.link);
-        } finally {
-          renames.close();
-        }
-      });
+      return withHandle(temporary, publish);
     });
   });
 }

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { imageFormats, type ConversionRequest, type ConversionResult } from "../../shared/conversion";
+import { imageFormats, isWordDocument, type ConversionRequest, type ConversionResult } from "../../shared/conversion";
 import { MAX_JSON_BODY_BYTES, MAX_OPERATION_PATHS } from "../../shared/request-limits";
 import type { FileEntry } from "../../shared/types";
 import { api } from "@/lib/api";
@@ -8,6 +8,12 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dial
 import { FormatField, formatLabels, movePage, PageOrder, type DialogTarget } from "./conversion-controls";
 import { PdfImageExport } from "./pdf-image-export";
 const basename = (path: string) => path.slice(path.lastIndexOf("/") + 1);
+const conversionNotes: Partial<Record<DialogTarget, string>> = {
+  clean: "Re-encode JPEG, PNG, or WebP copies in their original format. Each copy keeps the visible orientation and drops embedded metadata, including GPS.",
+  "word-pdf": "Save a separate PDF beside each Word document. Requires LibreOffice Writer on this computer.",
+  docx: "Export selectable text as editable Word paragraphs. Tables and columns may change reading order or lose their layout. Scanned pages need OCR. Requires local Poppler (pdftotext).",
+  pdf: "Save one PDF with one image per page. Each page uses a JPEG on a white background. All pages must be readable to save the PDF.",
+};
 
 function selectionLimitError(data: ConversionRequest) {
   if (data.paths.length > MAX_OPERATION_PATHS)
@@ -55,11 +61,13 @@ export function ConversionDialog({ files, clean, readOnly, refresh, close }: {
 }) {
   const images = files.filter((file) => file.kind === "image").length;
   const pdfs = files.filter((file) => file.kind === "pdf").length;
+  const documents = files.filter(isWordDocument).length;
   const targets: DialogTarget[] = [];
   if (images) targets.push(...imageFormats);
   if (images === files.length) targets.push("pdf");
   if (pdfs) targets.push("docx");
   if (files.length === 1 && pdfs === 1) targets.push("page-images");
+  if (documents) targets.push("word-pdf");
   const [target, setTarget] = useState<DialogTarget>(clean ? "clean" : targets[0]);
   const [requestedPages, setRequestedPages] = useState(0);
   const [order, setOrder] = useState(files);
@@ -90,15 +98,10 @@ export function ConversionDialog({ files, clean, readOnly, refresh, close }: {
       }
     }
   }
-  const count = target === "docx" ? pdfs : images;
-  const description = clean
-    ? "Re-encode JPEG, PNG, or WebP copies in their original format. Each copy keeps the visible orientation and drops embedded metadata, including GPS."
-    : target === "docx"
-      ? "Export selectable text as editable Word paragraphs. Tables and columns may change reading order or lose their layout. Scanned pages need OCR. Requires local Poppler (pdftotext)."
-      : target === "pdf"
-        ? "Save one PDF with one image per page. Each page uses a JPEG on a white background. All pages must be readable to save the PDF."
-        : `Re-encode each image as a ${formatLabels[target]} copy beside its source.` +
-          (target === "jpeg" ? " Transparent areas become white." : "");
+  const count = target === "word-pdf" ? documents : target === "docx" ? pdfs : images;
+  const supported = target === "word-pdf" ? "have a .docx extension" : target === "docx" ? "have a PDF extension" : "have image extensions";
+  const description = conversionNotes[target] ?? (`Re-encode each image as a ${formatLabels[target]} copy beside its source.` +
+    (target === "jpeg" ? " Transparent areas become white." : ""));
   const copies = result?.copies.length ?? 0;
   const summary = target === "page-images"
     ? `Saved ${copies} of ${requestedPages} ${requestedPages === 1 ? "image" : "images"}.`
@@ -122,7 +125,7 @@ export function ConversionDialog({ files, clean, readOnly, refresh, close }: {
           <p className="conversion-note">{description}</p>
           {count < files.length && (
             <p className="conversion-note">
-              {count} of {files.length} selected files {target === "docx" ? "have a PDF extension" : "have image extensions"}.
+              {count} of {files.length} selected files {supported}.
               {" "}Other file types will appear under Failed files.
             </p>
           )}
@@ -136,7 +139,8 @@ export function ConversionDialog({ files, clean, readOnly, refresh, close }: {
           {result ? <Button variant="default" onClick={close}>Done</Button> : <>
             <Button variant="outline" disabled={running} onClick={close}>Cancel</Button>
             <Button variant="default" disabled={readOnly || running || !!limitError} onClick={() => void save()}>
-              {running ? "Saving…" : target === "pdf" ? "Save PDF" : files.length === 1 ? "Save copy" : "Save copies"}
+              {running ? "Saving…" : target === "word-pdf" && documents > 1 ? `Save ${documents} PDFs`
+                : target === "pdf" || target === "word-pdf" ? "Save PDF" : files.length === 1 ? "Save copy" : "Save copies"}
             </Button>
           </>}
         </div>}

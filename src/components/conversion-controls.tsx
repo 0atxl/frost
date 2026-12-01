@@ -7,6 +7,7 @@ export type DialogTarget = ConversionTarget | "page-images";
 export const formatLabels: Record<DialogTarget, string> = {
   jpeg: "JPEG", png: "PNG", webp: "WebP", pdf: "PDF", docx: "Word (.docx)", clean: "Remove metadata",
   "page-images": "PDF pages as images",
+  "word-pdf": "PDF",
 };
 
 export function FormatField<T extends DialogTarget>({ label, formats, value, change, disabled }: {

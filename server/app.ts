@@ -619,7 +619,7 @@ export async function createApp(options: AppOptions) {
           }
           if (url.pathname === "/api/convert") {
             const target = data.target;
-            if (!isImageFormat(target) && target !== "clean" && target !== "pdf" && target !== "docx")
+            if (!isImageFormat(target) && target !== "clean" && target !== "pdf" && target !== "docx" && target !== "word-pdf")
               throw new FileError("Choose a supported conversion target.");
             const inputs = paths(data.paths);
             const result = await conversionJob(() => convertFiles(files, inputs, target, active));

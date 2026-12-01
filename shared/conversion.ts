@@ -14,7 +14,10 @@ export interface PdfPageImageRequest {
   format: PdfImageFormat;
   dpi: number;
 }
-export type ConversionTarget = ImageFormat | "clean" | "pdf" | "docx";
+export type ConversionTarget = ImageFormat | "clean" | "pdf" | "docx" | "word-pdf";
+export function isWordDocument(file: { kind: string; extension: string }) {
+  return file.kind !== "folder" && file.extension === "docx";
+}
 export interface ConversionRequest {
   paths: string[];
   target: ConversionTarget;

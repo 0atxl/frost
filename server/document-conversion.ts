@@ -1,6 +1,25 @@
 import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { FileError, errorMessage } from "./filesystem.js";
 import type { ConversionResult } from "../shared/conversion.js";
+
+const maxWordPdfBytes = 100 * 1024 * 1024;
+const wordPdfHelper = fileURLToPath(new URL("./word_pdf.py", import.meta.url));
+
+export function wordPdf(docx: Buffer) {
+  return new Promise<Buffer>((resolve, reject) => {
+    const child = execFile("/usr/bin/python3", ["-I", wordPdfHelper, String(maxWordPdfBytes)], {
+      encoding: "buffer", maxBuffer: maxWordPdfBytes,
+    }, (error, stdout, stderr) => {
+      if (!error) return resolve(stdout);
+      if (error.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+        return reject(new FileError("The exported PDF exceeds 100 MiB."));
+      reject(new FileError(stderr.toString("utf8").trim() || "Frost could not start the Word to PDF helper."));
+    });
+    child.stdin?.on("error", () => {}); // A missing converter can exit before reading the snapshot.
+    child.stdin?.end(docx);
+  });
+}
 
 // Feed Poppler the bytes Frost has opened. The converter never resolves a user path.
 function extractText(pdf: Buffer) {

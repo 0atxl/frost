@@ -9,7 +9,7 @@
   },
   "scripts": {
     "dev": "node --import tsx scripts/dev.ts",
-    "build": "tsc -b && vite build && tsc -p tsconfig.server.json && cp server/desktop.py server/archives.py server/rename.py server/text_editor.py build/server/",
+    "build": "tsc -b && vite build && tsc -p tsconfig.server.json && cp server/desktop.py server/archives.py server/rename.py server/text_editor.py server/word_pdf.py build/server/",
     "start": "node build/server/index.js",
     "test": "node --import tsx --test tests/*.test.ts",
     "check": "tsc -b && tsc -p tsconfig.server.json --noEmit",

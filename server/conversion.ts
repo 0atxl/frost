@@ -1,8 +1,8 @@
 import path from "node:path";
 import sharp from "sharp";
-import { isImageFormat, MAX_CONVERSION_SOURCE_BYTES, MAX_PDF_PAGE_PIXELS,
+import { isImageFormat, isWordDocument, MAX_CONVERSION_SOURCE_BYTES, MAX_PDF_PAGE_PIXELS,
   type ConversionResult, type ConversionTarget, type ImageFormat, type PdfPageImageRequest } from "../shared/conversion.js";
-import { imagePdf, editableWord, PdfPageErrors } from "./document-conversion.js";
+import { imagePdf, editableWord, PdfPageErrors, wordPdf } from "./document-conversion.js";
 import { classify, errorMessage, FileError, fileETag, type FileSystem } from "./filesystem.js";
 import { saveGeneratedCopy } from "./transfer.js";
 
@@ -111,6 +111,11 @@ export async function convertFiles(files: FileSystem, inputs: string[], target: 
       const directory = path.dirname(files.expand(first));
       const copy = await saveGeneratedCopy(files, directory, authorize, async () => {
         const stem = path.parse(first).name;
+        if (target === "word-pdf") {
+          if (!isWordDocument(classify(first, false))) throw new FileError("Choose a Word (.docx) document to convert to PDF.");
+          const data = await wordPdf(await readSource(files, first));
+          return { name: stem + ".pdf", data, atomic: true };
+        }
         if (target === "pdf") {
           const data = await imagePdf(sources, async (source) => {
             authorize();
@@ -133,7 +138,7 @@ export async function convertFiles(files: FileSystem, inputs: string[], target: 
         const image = await encodeImage(files, first, target);
         return { name: imageName(first, image.format, target === "clean"), data: image.data };
       });
-      result.copies.push({ path: copy.path, sources, warning });
+      result.copies.push({ path: copy.path, sources, warning: copy.warning ?? warning });
     } catch (error) {
       authorize();
       if (error instanceof PdfPageErrors) result.errors.push(...error.failures);

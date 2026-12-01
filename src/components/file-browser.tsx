@@ -49,6 +49,7 @@ import {
   Star,
 } from "lucide-react";
 import type { FileEntry } from "../../shared/types";
+import { isWordDocument } from "../../shared/conversion";
 import { extractionLabel, extractionStem } from "../../shared/archives";
 import { thumbnailUrl } from "@/lib/api";
 import { CachedThumbnail } from "./cached-thumbnail";
@@ -123,7 +124,7 @@ export function fileActionsFor(
           : true,
   );
   const hasImage = selection.some((entry) => entry.kind === "image");
-  if (hasImage || selection.some((entry) => entry.kind === "pdf"))
+  if (hasImage || selection.some((entry) => entry.kind === "pdf" || isWordDocument(entry)))
     available.push({ id: "convert", label: "Convert…", icon: FileOutput });
   if (hasImage)
     available.push({ id: "remove-metadata", label: "Remove metadata…", icon: Eraser });
