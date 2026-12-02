@@ -735,14 +735,14 @@ export async function createApp(options: AppOptions) {
           }
           if (url.pathname === "/api/compress") {
             const inputs = paths(data.paths);
+            const operation = data.destination === undefined ? "compress" : { shelfDestination: string(data.destination) };
+            const compress = (report?: ProgressListener, control?: OperationControl) =>
+              runArchive(files, operation, inputs, report, control);
             if (data.progress === true) {
-              await operationJobs.stream(res, lock, cookie, (report, control) =>
-                runArchive(files, "compress", inputs, report, control),
-              );
+              await operationJobs.stream(res, lock, cookie, compress);
               return;
             }
-            const archive = await runArchive(files, "compress", inputs);
-            json(res, archive, 201);
+            json(res, await compress(), 201);
             return;
           }
           if (url.pathname === "/api/extract") {

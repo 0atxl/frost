@@ -98,6 +98,8 @@ export function OperationActivity({ operations, floating = false, theme, home }:
   const destination = item.progress.destination || item.destination;
   const sourceDir = parent(item.kind === "compress" ? item.sources[0] : source);
   const destDir = destination === item.destination ? destination : parent(destination);
+  const multipleFolders = item.kind === "compress" && item.sources.some((path) => parent(path) !== sourceDir);
+  const from = multipleFolders ? "Multiple folders" : basename(sourceDir);
   const filename = item.sources.length > 1 && (item.kind === "compress" || !item.progress.source)
     ? `${item.sources.length} items` : basename(source);
   const control = controlState(item);
@@ -144,10 +146,10 @@ export function OperationActivity({ operations, floating = false, theme, home }:
           <button onClick={collapse} aria-label="Collapse activity" title="Collapse activity"><ChevronDown size={14} /></button>
         </div>
       </div>
-      <div className="operation-route" tabIndex={0} title={`${shortenPath(source, home)}
+      <div className="operation-route" tabIndex={0} title={`${multipleFolders ? from : shortenPath(source, home)}
 → ${shortenPath(destination, home)}`}>
         <span className="operation-filename">{filename}</span>
-        <span>{sourceDir === destDir ? `In ${basename(sourceDir)}` : `${basename(sourceDir)} → ${basename(destDir)}`}</span>
+        <span>{!multipleFolders && sourceDir === destDir ? `In ${from}` : `${from} → ${basename(destDir)}`}</span>
       </div>
       <div className="operation-chart" role="progressbar" aria-label={verbs[item.kind][0]}
         aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent ?? undefined}

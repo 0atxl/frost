@@ -1,5 +1,6 @@
 """Frost's Linux archive worker. All writes use exclusive creation in the selected folder."""
 
+import ctypes
 import errno
 import gzip
 import itertools
@@ -12,6 +13,7 @@ import stat
 import struct
 import sys
 import tarfile
+import tempfile
 import time
 import zipfile
 import zlib
@@ -103,14 +105,24 @@ def descriptor(name, flags, parent=None):
         os.close(fd)
 
 
+@contextmanager
+def directory_descriptor(path):
+    # Keep each lookup anchored so a replaced ancestor cannot redirect a read or write.
+    fd = os.open("/", DIR)
+    try:
+        for part in path.split("/"):
+            if part:
+                child = os.open(part, DIR, dir_fd=fd)
+                os.close(fd)
+                fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def enter_parent(path):
-    # Node resolved and authorized this canonical path. A renamed ancestor
-    # must not redirect the worker through a symlink between check and use.
-    os.chdir("/")
-    for part in path.split("/"):
-        if part:
-            with descriptor(part, DIR) as fd:
-                os.fchdir(fd)
+    with directory_descriptor(path) as fd:
+        os.fchdir(fd)
 
 
 def member_path(name, directory):
@@ -259,6 +271,186 @@ def compression_size(names):
     return sum(measure(name) for name in names)
 
 
+def numbered_name(stem, index, extension=""):
+    suffix = ("" if index == 1 else f" ({index})") + extension
+    return stem.encode()[:255 - len(suffix)].decode(errors="ignore") + suffix
+
+
+def shelf_members(sources):
+    folders = {}
+    used = set()
+    members = {}
+    for source in sources:
+        parent, name = os.path.split(source)
+        if parent not in folders:
+            stem = os.path.basename(parent).replace("\\", "_") or "Root"
+            stem = re.sub(r"^([A-Za-z]):", r"\1_", stem)
+            for index in itertools.count(1):
+                label = numbered_name(stem, index)
+                if label.casefold() not in used:
+                    folders[parent] = label
+                    used.add(label.casefold())
+                    break
+        members[source] = folders[parent] + "/" + name
+    return members
+
+
+@contextmanager
+def shelf_input(path, member):
+    progress.checkpoint()
+    parent, name = os.path.split(path)
+    try:
+        with directory_descriptor(parent) as folder, descriptor(name or ".", os.O_PATH | os.O_NOFOLLOW, folder) as fd:
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise ValueError("This shelf entry is now a folder.")
+            member_path(member, False)
+            with regular_input(fd) as source:
+                yield source
+    except FileNotFoundError as error:
+        raise ValueError(f"{path}: This shelf file no longer exists.") from error
+    except NotADirectoryError as error:
+        raise ValueError(f"{path}: A source folder is no longer a directory or is a symbolic link.") from error
+    except PermissionError as error:
+        raise ValueError(f"{path}: Permission denied.") from error
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
+
+
+def write_zip_file(archive, source, member):
+    entry = zipfile.ZipInfo.from_file(f"/proc/self/fd/{source.fileno()}", member, strict_timestamps=False)
+    entry.compress_type = zipfile.ZIP_DEFLATED
+    with archive.open(entry, "w") as destination:
+        copy_bytes(source, destination, entry.file_size)
+
+
+@contextmanager
+def named_shelf_stage(directory, job):
+    # On mounts without O_TMPFILE, rename from an owner-controlled directory.
+    # Keep this directory for later jobs. Its public name is never disposable.
+    holding = f".frost-zip-{os.geteuid()}"
+    while holding == job.get("reserved") or os.path.join(job["parent"], holding) in job["sources"]:
+        holding += "-2"
+    try:
+        os.mkdir(holding, 0o700, dir_fd=directory)
+    except FileExistsError:
+        pass
+    with descriptor(holding, DIR, directory) as stage:
+        info = os.fstat(stage)
+        if info.st_dev != os.fstat(directory).st_dev:
+            raise ValueError("The ZIP staging folder is on another filesystem.")
+        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise ValueError("Frost needs a staging folder that only its owner can write to.")
+        rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+        if rename is None:
+            raise ValueError("This system cannot publish a staged ZIP without replacing an existing entry.")
+        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+        rename.restype = ctypes.c_int
+        fd, temporary = tempfile.mkstemp(prefix="archive-", dir=f"/proc/self/fd/{stage}")
+        slot = os.path.basename(temporary)
+
+        def publish(name):
+            held = os.fstat(fd)
+            if held.st_nlink != 1 or not os.path.samestat(held, os.stat(slot, dir_fd=stage, follow_symlinks=False)):
+                raise ValueError("The staged ZIP changed before publication.")
+            # Linux RENAME_NOREPLACE commits the complete file in one step.
+            if rename(stage, os.fsencode(slot), directory, os.fsencode(name), 1):
+                code = ctypes.get_errno()
+                raise OSError(code, os.strerror(code))
+
+        try:
+            yield fd, publish
+        except BaseException as error:
+            # Linux has no unlink-by-inode for a named file. Report both the
+            # slot and the pinned file's current path if someone moved it.
+            recovery = os.path.join(job["parent"], holding, slot)
+            paths = []
+            try:
+                recovery = os.path.join(os.readlink(f"/proc/self/fd/{stage}"), slot)
+                current = os.readlink(f"/proc/self/fd/{fd}")
+                if current != recovery and os.fstat(fd).st_nlink:
+                    paths.append(current)
+            except OSError:
+                pass
+            paths.append(recovery)
+            raise ValueError(f"{error} Inspect for recovery: {', '.join(paths)}") from error
+        finally:
+            os.close(fd)
+
+
+@contextmanager
+def shelf_stage(directory, job):
+    try:
+        fd = os.open(".", os.O_TMPFILE | os.O_RDWR, 0o600, dir_fd=directory)
+    except OSError as error:
+        if error.errno not in (errno.EOPNOTSUPP, errno.EISDIR, errno.EINVAL, errno.ENOSYS):
+            raise
+        with named_shelf_stage(directory, job) as staged:
+            yield staged
+        return
+    # Closing an unpublished inode discards exactly our own bytes.
+    def publish(name):
+        os.link(f"/proc/self/fd/{fd}", name, dst_dir_fd=directory, follow_symlinks=True)
+
+    try:
+        yield fd, publish
+    finally:
+        os.close(fd)
+
+
+def create_shelf_zip(job):
+    members = shelf_members(job["sources"])
+    if len(members) > MAX_ENTRIES:
+        raise ValueError("Compression exceeds the 10,000-entry limit.")
+    progress.total = 0
+    for path, member in members.items():
+        with shelf_input(path, member) as source:
+            progress.total += os.fstat(source.fileno()).st_size
+
+    progress.checkpoint()
+    with descriptor(".", DIR) as directory, shelf_stage(directory, job) as (fd, publish):
+        progress.phase = "running"
+        progress.emit(force=True)
+        with os.fdopen(fd, "wb", closefd=False) as stream:
+            progress.writers.add(stream)
+            try:
+                with zipfile.ZipFile(stream, "w") as archive:
+                    for path, member in members.items():
+                        with shelf_input(path, member) as source:
+                            write_zip_file(archive, source, member)
+            finally:
+                progress.writers.discard(stream)
+        os.fsync(fd)
+        ready = os.fstat(fd)
+        for index in itertools.count(1):
+            progress.checkpoint()
+            if os.getcwd() != job["parent"]:
+                raise ValueError("The destination folder moved before the ZIP could be published.")
+            if os.fstat(fd).st_ctime_ns != ready.st_ctime_ns:
+                raise ValueError("The completed ZIP changed before publication.")
+            name = numbered_name(job["stem"], index, ".zip")
+            destination = os.path.join(job["parent"], name)
+            if name == job.get("reserved") or destination in members:
+                continue
+            try:
+                publish(name)
+            except OSError as error:
+                if error.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                    continue
+                raise ValueError(f"Could not publish the ZIP at {destination}. {error.strerror}.") from error
+            # Publication is the commit point. Never roll this name back.
+            actual = destination
+            try:
+                actual = os.path.join(os.readlink(f"/proc/self/fd/{directory}"), name)
+                published = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except OSError as error:
+                raise ValueError(f"Could not confirm the published ZIP. Inspect {actual}.") from error
+            if actual != destination or not os.path.samestat(ready, published):
+                raise ValueError(f"The destination changed during publication. Inspect {actual}.")
+            progress.destination = actual
+            progress.emit(force=True)
+            return name
+
+
 def compress(archive, parent, name, prefix=""):
     progress.checkpoint()
     path = prefix + name
@@ -276,10 +468,7 @@ def compress(archive, parent, name, prefix=""):
                         compress(archive, children, child.name, path + "/")
         else:
             with regular_input(fd) as source:
-                entry = zipfile.ZipInfo.from_file(f"/proc/self/fd/{fd}", path, strict_timestamps=False)
-                entry.compress_type = zipfile.ZIP_DEFLATED
-                with archive.open(entry, "w") as destination:
-                    copy_bytes(source, destination, entry.file_size)
+                write_zip_file(archive, source, path)
 
 
 class Extraction:
@@ -584,6 +773,8 @@ def run(job):
     progress = Progress(job.get("progress", False), job.get("controlled", False))
     progress.emit(force=True)
     enter_parent(job["parent"])
+    if job["operation"] == "shelf-zip":
+        return create_shelf_zip(job)
     output = NewItems()
     extracting = job["operation"] == "extract"
     extension = "" if extracting else ".zip"
@@ -592,9 +783,7 @@ def run(job):
             progress.total = compression_size(job["names"])
         for index in itertools.count(1):
             progress.checkpoint()
-            suffix = ("" if index == 1 else f" ({index})") + extension
-            stem = job["stem"].encode()[:255 - len(suffix)].decode(errors="ignore")
-            name = stem + suffix
+            name = numbered_name(job["stem"], index, extension)
             if name == job.get("reserved"):
                 continue
             try:

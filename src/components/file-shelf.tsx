@@ -6,22 +6,23 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } 
 
 export type ShelfEntry = Pick<FileEntry, "name" | "path" | "kind">;
 
-export function FileShelf({ entries, open, setOpen, destination, busy, transferTooLarge, canAdd, add, remove, clear, transfer, save }: {
+export function FileShelf({ entries, open, setOpen, destination, busy, transferTooLarge, zipTooLarge, canAdd, add, remove, clear, runHere, save }: {
   entries: ReadonlyMap<string, ShelfEntry>;
   open: boolean;
   setOpen: (open: boolean) => void;
   destination?: string;
   busy: boolean;
   transferTooLarge: boolean;
+  zipTooLarge: boolean;
   canAdd: boolean;
   add: () => void;
   remove: (path: string) => void;
   clear: () => void;
-  transfer: (mode: "copy" | "move") => void;
+  runHere: (action: "copy" | "move" | "zip") => void;
   save: () => void;
 }) {
   const count = entries.size;
-  const canTransfer = !!count && !!destination && !busy && !transferTooLarge;
+  const canWrite = !!count && !!destination && !busy;
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -56,17 +57,19 @@ export function FileShelf({ entries, open, setOpen, destination, busy, transferT
                 ))}
               </ul>
               <p className="shelf-destination">
-                {destination ? <>Destination <strong>{destination}</strong></> : "Open a writable folder to copy or move these files."}
+                {destination ? <>Destination <strong>{destination}</strong></> : "Open a writable folder to copy, move, or ZIP these files."}
               </p>
               {transferTooLarge && (
                 <p className="form-error" role="status">
-                  This shelf exceeds the transfer limit. Remove entries to copy or move the files.
+                  {zipTooLarge ? "Remove entries from the shelf to copy, move, or create a ZIP in one request."
+                    : "This shelf exceeds the transfer limit. Remove entries to copy or move the files."}
                 </p>
               )}
               <div className="dialog-actions">
                 <Button size="sm" variant="outline" onClick={save}>Save as collection</Button>
-                <Button size="sm" variant="outline" disabled={!canTransfer} onClick={() => transfer("copy")}>Copy here</Button>
-                <Button size="sm" variant="outline" disabled={!canTransfer} onClick={() => transfer("move")}>Move here</Button>
+                <Button size="sm" variant="outline" disabled={!canWrite || transferTooLarge} onClick={() => runHere("copy")}>Copy here</Button>
+                <Button size="sm" variant="outline" disabled={!canWrite || transferTooLarge} onClick={() => runHere("move")}>Move here</Button>
+                <Button size="sm" variant="outline" disabled={!canWrite || zipTooLarge} onClick={() => runHere("zip")}>Create ZIP here</Button>
               </div>
             </>
           )}

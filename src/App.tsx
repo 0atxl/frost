@@ -58,7 +58,7 @@ import type {
   Session,
   TrashEntry,
 } from "../shared/types";
-import { api, shelfTransferTooLarge } from "./lib/api";
+import { api, shelfRequestLimits } from "./lib/api";
 import {
   cn,
   formatDate,
@@ -235,8 +235,8 @@ export function App({
   const [editor, setEditor] = useState<FileEntry | null>(null);
   const browsingFiles = !showTrash && !showCollections && !analyzing;
   const shelfDestination = browsingFiles && listing && !listing.readOnly ? listing.path : undefined;
-  const shelfTooLarge = useMemo(
-    () => shelfTransferTooLarge([...shelf.keys()], shelfDestination ?? ""),
+  const { transferTooLarge, zipTooLarge } = useMemo(
+    () => shelfRequestLimits([...shelf.keys()], shelfDestination ?? ""),
     [shelf, shelfDestination],
   );
   const collections = useCollections(
@@ -734,7 +734,7 @@ export function App({
     const file = files[0];
     if (action === "space-usage") openSpaceUsage(file.path);
     if (action === "compress" || action === "extract") {
-      void archive(action, files);
+      void archive(action, files.map((file) => file.path));
       return;
     }
     if (action === "pin") toggleFolderPin(file.path);
@@ -771,15 +771,15 @@ export function App({
       void copyPath(files.map((f) => f.path).join("\n"));
   }
 
-  async function archive(action: "compress" | "extract", files: FileEntry[]) {
+  async function archive(action: "compress" | "extract", paths: string[], destination?: string) {
     setBusy(action === "compress" ? "Creating ZIP" : "Extracting archive");
-    const activity = operations.start(action, files.map((file) => file.path), currentPath);
+    const activity = operations.start(action, paths, destination ?? currentPath);
     try {
       const result =
         action === "compress"
-          ? await api.compress(files.map((file) => file.path), activity.onProgress)
-          : await api.extract(files[0].path, activity.onProgress);
-      pendingSelection.current = result;
+          ? await api.compress(paths, activity.onProgress, destination)
+          : await api.extract(paths[0], activity.onProgress);
+      if (browserView.current?.directory === (destination ?? currentPath)) pendingSelection.current = result;
       const message = action === "compress"
           ? `Created ${result.name}`
           : `Extracted to ${result.name}/`;
@@ -2160,7 +2160,8 @@ export function App({
               setOpen={setShelfOpen}
               destination={shelfDestination}
               busy={!!busy}
-              transferTooLarge={shelfTooLarge}
+              transferTooLarge={transferTooLarge}
+              zipTooLarge={zipTooLarge}
               canAdd={selectedFiles.some((file) => file.kind !== "folder")}
               add={() => handleAction("add-to-shelf")}
               remove={(path) => setShelf((current) => {
@@ -2169,10 +2170,12 @@ export function App({
                 return next;
               })}
               clear={() => setShelf(new Map())}
-              transfer={(mode) => {
-                if (!shelfDestination || busy || !shelf.size || shelfTooLarge) return;
+              runHere={(action) => {
+                if (!shelfDestination || busy || !shelf.size || (action === "zip" ? zipTooLarge : transferTooLarge)) return;
+                const paths = [...shelf.keys()];
                 setShelfOpen(false);
-                void transfer([...shelf.keys()], shelfDestination, mode, "shelf");
+                if (action === "zip") void archive("compress", paths, shelfDestination);
+                else void transfer(paths, shelfDestination, action, "shelf");
               }}
               save={() => {
                 setShelfOpen(false);

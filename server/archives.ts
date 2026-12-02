@@ -6,9 +6,10 @@ import type { Writable } from "node:stream";
 import { extractionStem, type ArchiveListing } from "../shared/archives.js";
 import { OperationCanceled, type ProgressListener } from "../shared/progress.js";
 import type { OperationControl } from "./operation-control.js";
-import { FileError, FileSystem } from "./filesystem.js";
+import { errorMessage, FileError, FileSystem } from "./filesystem.js";
 
 const workerPath = fileURLToPath(new URL("./archives.py", import.meta.url));
+const systemPath = /^\/(?:dev|proc|sys)(?:\/|$)/;
 
 export async function listArchive(files: FileSystem, input: string, signal: AbortSignal) {
   const name = path.basename(input);
@@ -75,26 +76,33 @@ export async function listArchive(files: FileSystem, input: string, signal: Abor
 
 export function runArchive(
   files: FileSystem,
-  operation: "compress" | "extract",
+  operation: "compress" | "extract" | { shelfDestination: string },
   inputs: string[],
   report?: ProgressListener,
   control?: OperationControl,
 ) {
   return files.exclusive(async () => {
     report?.({ processedBytes: 0, totalBytes: null, phase: "preparing" });
-    const sources: string[] = [];
+    const shelf = typeof operation === "object";
+    const selected = new Set<string>();
     for (const input of inputs) {
       await control?.checkpoint();
-      const source = await files.mutationPath(input);
-      if (/^\/(?:dev|proc|sys)(?:\/|$)/.test(source))
-        throw new FileError(
-          "System interfaces cannot be used in archives.",
-          403,
-        );
-      sources.push(source);
+      try {
+        // The shelf worker opens every path component without following links.
+        const source = shelf ? files.expand(input) : await files.mutationPath(input);
+        if (systemPath.test(source))
+          throw new FileError("System interfaces cannot be used in archives.", 403);
+        selected.add(source);
+      } catch (error) {
+        if (!shelf) throw error;
+        throw new FileError(`${input}: ${errorMessage(error)}`, error instanceof FileError ? error.status : 400);
+      }
     }
-    const parent = path.dirname(sources[0]);
-    if (sources.some((source) => path.dirname(source) !== parent))
+    const sources = [...selected];
+    const parent = shelf ? await files.resolve(operation.shelfDestination) : path.dirname(sources[0]);
+    if (shelf && systemPath.test(parent))
+      throw new FileError("System interfaces cannot be used as archive destinations.", 403);
+    if (!shelf && sources.some((source) => path.dirname(source) !== parent))
       throw new FileError("Select items from the same folder.");
     if (!(await files.writable(parent)))
       throw new FileError(
@@ -102,7 +110,7 @@ export function runArchive(
         403,
       );
 
-    const names = [...new Set(sources.map((source) => path.basename(source)))];
+    const names = sources.map((source) => path.basename(source));
     const stem =
       operation === "extract"
         ? extractionStem(names[0])
@@ -143,7 +151,7 @@ export function runArchive(
           }
           report?.({
             ...progress,
-            source: sources.length === 1 ? sources[0] : parent,
+            source: sources.length === 1 ? sources[0] : shelf ? undefined : parent,
             destination: progress.destination || parent,
           });
         } catch {
@@ -176,7 +184,8 @@ export function runArchive(
         path.dirname(files.dataDir) === parent
           ? path.basename(files.dataDir)
           : undefined;
-      child.stdin.end(JSON.stringify({ operation, parent, names, stem, reserved, progress: !!report, controlled: !!control }));
+      const selection = shelf ? { operation: "shelf-zip", sources } : { operation, names };
+      child.stdin.end(JSON.stringify({ ...selection, parent, stem, reserved, progress: !!report, controlled: !!control }));
     });
     return { name, path: path.join(parent, name) };
   }, control);
