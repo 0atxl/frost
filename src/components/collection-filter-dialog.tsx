@@ -7,6 +7,11 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dial
 
 export type FilterAction = { type: "create" } | { type: "edit" | "delete"; filter: SavedCollectionFilter };
 
+const recentFilterPresets = [
+  { name: "Recent PDFs", kind: "pdf" },
+  { name: "Recent photos", kind: "image" },
+] as const;
+
 export function CollectionFilterDialog({ action, folderChoices, labels, saved, deleted, close, restoreFocus }: {
   action: FilterAction;
   folderChoices: { name: string; path: string }[];
@@ -35,6 +40,12 @@ export function CollectionFilterDialog({ action, folderChoices, labels, saved, d
   }
   for (const path of folders) {
     if (!choices.has(path)) choices.set(path, path);
+  }
+
+  function applyPreset(preset: (typeof recentFilterPresets)[number]) {
+    setName(preset.name);
+    setKind(preset.kind);
+    setDays("30");
   }
 
   function toggleFolder(path: string, checked: boolean) {
@@ -82,6 +93,18 @@ export function CollectionFilterDialog({ action, folderChoices, labels, saved, d
         <form onSubmit={submit}>
           {!deleting && (
             <>
+              {action.type === "create" && (
+                <fieldset className="dialog-field" disabled={busy}>
+                  <legend>Presets (optional)</legend>
+                  <div className="mt-1.5 flex flex-wrap gap-2">
+                    {recentFilterPresets.map((preset) => (
+                      <Button key={preset.kind} type="button" size="sm" variant="outline" onClick={() => applyPreset(preset)}>
+                        {preset.name}
+                      </Button>
+                    ))}
+                  </div>
+                </fieldset>
+              )}
               <label className="dialog-field">
                 Filter name
                 <input value={name} required maxLength={100} readOnly={busy} onChange={(event) => setName(event.target.value)} />
