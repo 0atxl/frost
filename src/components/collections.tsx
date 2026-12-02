@@ -135,14 +135,15 @@ export function CollectionsPane({
       {error && <p className="collections-error" role="alert">{error}</p>}
       {savedFilter && (
         <p className="collection-filter-scope">
-          Files directly inside {savedFilter.folders.length === 1 ? "the selected folder" : `${savedFilter.folders.length} selected folders`}.
+          {savedFilter.folders.length} {savedFilter.folders.length === 1 ? "folder" : "folders"} selected.
+          {" "}{savedFilter.includeSubfolders ? "Subfolders included." : "Direct files only."}
         </p>
       )}
       {!!folderErrors?.length && (
         <div className="collection-filter-errors" role="status">
           <p>Some folders could not be fully scanned.</p>
           <ul>
-            {folderErrors.map(({ path, message }) => <li key={path}><strong>{path}</strong> · {message}</li>)}
+            {folderErrors.map(({ path, message }) => <li key={`${path}\0${message}`}><strong>{path}</strong> · {message}</li>)}
           </ul>
         </div>
       )}

@@ -8,6 +8,7 @@ import {
   classify,
   deletionIdentity,
   errorMessage,
+  mountId,
   readMounts,
 } from "./filesystem.js";
 import type { AppLock } from "./auth.js";
@@ -113,14 +114,6 @@ class Page {
       count: this.count,
     };
   }
-}
-
-function mountId(fd: number) {
-  return fs.readFile(`/proc/self/fdinfo/${fd}`, "utf8").then((info) => {
-    const id = /^mnt_id:\s*(\d+)$/m.exec(info)?.[1];
-    if (!id) throw new FileError("Could not identify this mount.");
-    return id;
-  });
 }
 
 export class SpaceUsageScan {

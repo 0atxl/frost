@@ -15,6 +15,7 @@ export const COLLECTION_FILTER_KINDS = {
 export interface CollectionFilterSettings {
   name: string;
   folders: string[];
+  includeSubfolders?: boolean;
   kind?: keyof typeof COLLECTION_FILTER_KINDS;
   modifiedWithinDays?: number;
   label?: string;

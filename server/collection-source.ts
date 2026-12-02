@@ -3,26 +3,32 @@ import type { Dir } from "node:fs";
 import path from "node:path";
 import type { CollectionFilterSettings, CollectionMetadata } from "../shared/collections.js";
 import type { FileEntry } from "../shared/types.js";
-import { classify, errorMessage, FileError, FileSystem, mapLimit } from "./filesystem.js";
+import { classify, errorMessage, FileError, FileSystem, mapLimit, mountId, readMounts } from "./filesystem.js";
 
 type FolderRequest = {
   type: "folder";
   path: string;
+  includeSubfolders?: boolean;
+  rootMount?: string;
   kind: CollectionFilterSettings["kind"];
   modifiedSince?: number;
   now: number;
 };
 
 export type SourceRequest = { type: "metadata"; path: string } | FolderRequest | { type: "next" };
+export type SourceBatch = { files: FileEntry[]; subfolders: string[]; mount?: string };
 export type SourceReply =
   | { type: "metadata"; metadata: CollectionMetadata }
-  | { type: "page"; files: FileEntry[]; done: boolean }
+  | ({ type: "page"; done: boolean } & SourceBatch)
   | { type: "error"; message: string };
+export type SourceMessage = SourceReply | ({ type: "progress" } & SourceBatch);
 
 const FOLDER_PAGE_SIZE = 128;
 
 const files = new FileSystem(process.argv[2], process.argv[3]);
-let scan: { directory: Dir; folder: string; rules: FolderRequest } | undefined;
+const systemPath = /^\/(?:proc|sys|dev)(?:\/|$)/;
+type FolderScan = { directory: Dir; folder: string; rules: FolderRequest; mounts?: Set<string>; mount?: string };
+let scan: FolderScan | undefined;
 
 async function metadata(source: string): Promise<CollectionMetadata> {
   try {
@@ -39,16 +45,34 @@ async function metadata(source: string): Promise<CollectionMetadata> {
   }
 }
 
-async function handle(request: SourceRequest): Promise<SourceReply> {
-  if (request.type === "metadata") return { type: "metadata", metadata: await metadata(request.path) };
-  if (request.type === "folder") {
-    const folder = await files.resolve(request.path);
+async function openFolder(rules: FolderRequest): Promise<FolderScan | undefined> {
+  if (!rules.includeSubfolders) {
+    const folder = await files.resolve(rules.path);
     await fs.access(folder, fs.constants.R_OK | fs.constants.X_OK);
-    scan = { directory: await fs.opendir(folder, { bufferSize: FOLDER_PAGE_SIZE }), folder, rules: request };
+    return { directory: await fs.opendir(folder, { bufferSize: FOLDER_PAGE_SIZE }), folder, rules };
   }
-  if (!scan) throw new FileError("The folder scan has ended.");
-  const { directory, folder, rules } = scan;
-  const sources: string[] = [];
+  const folder = files.expand(rules.path);
+  if (systemPath.test(folder)) throw new FileError("System interfaces cannot be scanned.");
+  const mounts = new Set((await readMounts()).map((entry) => entry.path));
+  if (rules.rootMount && mounts.has(folder)) return;
+  // Read through the checked descriptor. A queued directory can be replaced by
+  // a link or a bind mount between listing its parent and opening it.
+  const handle = await fs.open(folder, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    const anchor = `/proc/self/fd/${handle.fd}`;
+    if (await fs.readlink(anchor) !== folder) throw new FileError("The folder moved or its path contains a symbolic link.");
+    const mount = await mountId(handle.fd);
+    if (rules.rootMount && mount !== rules.rootMount) throw new FileError("The mount changed during the scan.");
+    await fs.access(anchor, fs.constants.R_OK | fs.constants.X_OK);
+    return { directory: await fs.opendir(anchor, { bufferSize: FOLDER_PAGE_SIZE }), folder, rules, mounts, mount };
+  } finally {
+    await handle.close();
+  }
+}
+
+type Candidate = { path: string; match?: FileEntry };
+
+async function readPage({ directory, folder, rules, mounts }: FolderScan, candidates: Candidate[], subfolders: string[]) {
   let done = false;
   for (let index = 0; index < FOLDER_PAGE_SIZE; index++) {
     const child = await directory.read();
@@ -58,21 +82,64 @@ async function handle(request: SourceRequest): Promise<SourceReply> {
       done = true;
       break;
     }
-    if ((child.isFile() || child.isSymbolicLink()) &&
+    const location = path.join(folder, child.name);
+    if (mounts && (mounts.has(location) || location === files.dataDir || systemPath.test(location))) continue;
+    if (rules.includeSubfolders && child.isDirectory()) {
+      subfolders.push(location);
+    } else if ((child.isFile() || child.isSymbolicLink()) &&
         (!rules.kind || classify(child.name, false).kind === rules.kind)) {
-      sources.push(path.join(folder, child.name));
+      candidates.push({ path: location });
     }
   }
-  const entries = await mapLimit(sources, 16, async (source) => {
-    const result = await metadata(source);
-    if (result.status !== "available") return null;
+  await mapLimit(candidates, 16, async (candidate) => {
+    const result = await metadata(candidate.path);
+    if (result.status !== "available") return;
     if (rules.modifiedSince !== undefined) {
       const modified = Date.parse(result.file.modified);
-      if (modified < rules.modifiedSince || modified > rules.now) return null;
+      if (modified < rules.modifiedSince || modified > rules.now) return;
     }
-    return result.file;
+    candidate.match = result.file;
   });
-  return { type: "page", done, files: entries.filter((entry) => entry !== null) };
+  return done;
+}
+
+async function handle(request: SourceRequest): Promise<SourceReply> {
+  if (request.type === "metadata") return { type: "metadata", metadata: await metadata(request.path) };
+  if (request.type === "folder") {
+    scan = await openFolder(request);
+    if (!scan) return { type: "page", done: true, files: [], subfolders: [] };
+  }
+  if (!scan) throw new FileError("The folder scan has ended.");
+  const { mount } = scan;
+  const candidates: Candidate[] = [];
+  const subfolders: string[] = [];
+  function takeBatch(): SourceBatch {
+    const files: FileEntry[] = [];
+    for (const candidate of candidates) {
+      if (candidate.match) {
+        files.push(candidate.match);
+        candidate.match = undefined;
+      }
+    }
+    return { files, subfolders: subfolders.splice(0), mount };
+  }
+  // A slow lookup in this page must not strand completed matches in a worker
+  // that the parent is about to stop. Fast pages still use a single IPC reply.
+  const flush = () => {
+    const batch = takeBatch();
+    if (process.connected && (batch.files.length || batch.subfolders.length))
+      process.send?.({ type: "progress", ...batch } satisfies SourceMessage);
+  };
+  const timer = setInterval(flush, 100);
+  try {
+    const done = await readPage(scan, candidates, subfolders);
+    return { type: "page", done, ...takeBatch() };
+  } catch (error) {
+    flush();
+    throw error;
+  } finally {
+    clearInterval(timer);
+  }
 }
 
 process.on("message", async (message) => {
@@ -81,6 +148,8 @@ process.on("message", async (message) => {
   try {
     result = await handle(message as SourceRequest);
   } catch (error) {
+    await scan?.directory.close().catch(() => {});
+    scan = undefined;
     result = { type: "error", message: errorMessage(error) };
   }
   if (process.connected) process.send?.(result);

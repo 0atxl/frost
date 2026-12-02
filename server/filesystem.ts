@@ -182,6 +182,13 @@ export function isRemoteFileSystem(fileSystem: string) {
   return /^(?:fuse(?:\.|$)|nfs\d*$|cifs$|smb3?$|9p$|afs$|ceph$|glusterfs$|autofs$)/.test(fileSystem);
 }
 
+export async function mountId(fd: number) {
+  const info = await fs.readFile(`/proc/self/fdinfo/${fd}`, "utf8");
+  const id = /^mnt_id:\s*(\d+)$/m.exec(info)?.[1];
+  if (!id) throw new FileError("Could not identify this mount.");
+  return id;
+}
+
 let mountCache: { at: number; mounts: { path: string; ro: boolean; fileSystem: string }[] } = {
   at: 0,
   mounts: [],

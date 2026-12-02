@@ -1,6 +1,6 @@
 import { fork } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { on } from "node:events";
 import * as fs from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,12 +9,16 @@ import {
   type CollectionDetail, type CollectionEvent, type CollectionFilterEvent, type CollectionFilterSettings,
   type CollectionMatch, type CollectionMetadata, type SavedCollectionFilter,
 } from "../shared/collections.js";
-import type { SourceRequest, SourceReply } from "./collection-source.js";
+import type { SourceBatch, SourceMessage, SourceRequest, SourceReply } from "./collection-source.js";
 import { FileError, type FileSystem, errorMessage, isRemoteFileSystem, mapLimit, readMounts, within } from "./filesystem.js";
 
 const SOURCE_WORKERS_PER_VIEW = 3;
 const MAX_SOURCE_WORKERS = 12;
 const SOURCE_TIMEOUT_MS = 5000;
+const MAX_FILTER_FOLDERS = 512;
+const MAX_FILTER_PAGES = 1024;
+const MAX_FILTER_MATCHES = 2000;
+const FILTER_TIMEOUT_MS = 30_000;
 const sourceWorker = fileURLToPath(new URL(
   import.meta.url.endsWith(".ts") ? "./collection-source.ts" : "./collection-source.js",
   import.meta.url,
@@ -68,6 +72,7 @@ function isStoredFilter(input: unknown): input is SavedCollectionFilter {
   const filter = input as Partial<SavedCollectionFilter>;
   return typeof filter.id === "string" && typeof filter.name === "string" &&
     Array.isArray(filter.folders) && !!filter.folders.length && filter.folders.every(isStoredPath) &&
+    (filter.includeSubfolders === undefined || typeof filter.includeSubfolders === "boolean") &&
     isFilterKind(filter.kind) && isFilterDays(filter.modifiedWithinDays) &&
     (filter.label === undefined || isLabelName(filter.label));
 }
@@ -86,6 +91,13 @@ function findFilter(filters: SavedCollectionFilter[], id: string) {
   const filter = filters.find((item) => item.id === id);
   if (!filter) throw new FileError("This saved filter no longer exists.", 404);
   return filter;
+}
+
+async function runSourceWorkers(sources: number, work: () => Promise<void>) {
+  const workers = Array.from({ length: Math.min(sources, SOURCE_WORKERS_PER_VIEW) }, work);
+  const results = await Promise.allSettled(workers);
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure?.status === "rejected") throw failure.reason;
 }
 
 export class Collections {
@@ -202,16 +214,22 @@ export class Collections {
     });
     return {
       stop,
-      async request(message: SourceRequest, signal: AbortSignal): Promise<SourceReply | undefined> {
+      async request(
+        message: SourceRequest, signal: AbortSignal, progress?: (batch: SourceBatch) => Promise<void>,
+      ): Promise<SourceReply | undefined> {
         signal.throwIfAborted();
         const deadline = AbortSignal.timeout(SOURCE_TIMEOUT_MS);
-        const reply = once(child, "message", {
+        const replies = on(child, "message", {
           signal: AbortSignal.any([signal, stopped.signal, deadline]),
         });
         child.send(message, (error) => { if (error) stop(); });
         try {
-          const [result] = await reply;
-          return result;
+          for await (const [reply] of replies) {
+            signal.throwIfAborted();
+            const result = reply as SourceMessage;
+            if (result.type !== "progress") return result;
+            await progress?.(result);
+          }
         } catch (error) {
           if (signal.aborted || !deadline.aborted) throw error;
           stop();
@@ -238,7 +256,7 @@ export class Collections {
     const pending = [...local, ...remote];
     const stalledMounts = new Set<string>();
     let next = 0;
-    const workers = Array.from({ length: Math.min(SOURCE_WORKERS_PER_VIEW, pending.length) }, async () => {
+    await runSourceWorkers(pending.length, async () => {
       let worker: ReturnType<Collections["startSourceWorker"]>;
       try {
         while (!signal.aborted && next < pending.length) {
@@ -266,9 +284,6 @@ export class Collections {
         worker?.stop();
       }
     });
-    const results = await Promise.allSettled(workers);
-    const failure = results.find((result) => result.status === "rejected");
-    if (failure?.status === "rejected") throw failure.reason;
   }
 
   async filterDetail(id: string) {
@@ -285,36 +300,118 @@ export class Collections {
     const modifiedSince = filter.modifiedWithinDays === undefined ? undefined : now - filter.modifiedWithinDays * 86_400_000;
     const label = filter.label?.toLowerCase();
     const seen = new Set<string>();
+    const recursive = filter.includeSubfolders === true;
+    const deadline = recursive ? AbortSignal.timeout(FILTER_TIMEOUT_MS) : undefined;
+    const scanSignal = deadline ? AbortSignal.any([signal, deadline]) : signal;
+    type Folder = { path: string; root: string; rootMount?: string };
+    const queue: Folder[] = [];
+    const scheduled = new Set<string>();
+    const limited = new Map<string, string>();
+    let next = 0;
+    let pages = 0;
+    let matchLimit: string | undefined;
+    const timeLimit = `Reached the ${FILTER_TIMEOUT_MS / 1000}-second scan limit.`;
 
-    await mapLimit(filter.folders, SOURCE_WORKERS_PER_VIEW, async (source) => {
+    // Bound the warning list as well as the queue. Keep one affected path per
+    // selected root when an entire branch or the remaining queue is skipped.
+    function markLimited(folder: Folder, reason: string) {
+      if (!limited.has(folder.root)) {
+        limited.set(folder.root, folder.root === folder.path ? reason : `${reason} Incomplete at ${folder.path}`);
+      }
+    }
+
+    function enqueue(folder: Folder) {
+      if (scheduled.has(folder.path)) return;
+      if (recursive && queue.length >= MAX_FILTER_FOLDERS) {
+        markLimited(folder, `Reached the ${MAX_FILTER_FOLDERS}-folder scan limit.`);
+        return;
+      }
+      scheduled.add(folder.path);
+      queue.push(folder);
+    }
+    // Claim explicit roots first, including mounts and overlapping selections.
+    for (const root of filter.folders) enqueue({ path: root, root });
+
+    function scanLimit() {
+      if (!recursive) return;
+      if (deadline?.aborted) return timeLimit;
+      if (matchLimit) return matchLimit;
+      if (pages >= MAX_FILTER_PAGES) return `Reached the ${MAX_FILTER_PAGES.toLocaleString("en-US")}-page scan limit.`;
+    }
+    const report = (path: string, message: string) => send({ type: "folder-error", folder: { path, message } });
+
+    async function collect(folder: Folder, batch: SourceBatch) {
+      for (const path of batch.subfolders) enqueue({ path, root: folder.root, rootMount: batch.mount });
+      const entries: CollectionMatch[] = [];
+      for (const file of batch.files) {
+        const fileLabels = labels[file.path] ?? [];
+        if (seen.has(file.path) || (label && !fileLabels.some((name) => name.toLowerCase() === label))) continue;
+        if (recursive && seen.size >= MAX_FILTER_MATCHES) {
+          matchLimit = `Reached the ${MAX_FILTER_MATCHES.toLocaleString("en-US")}-match limit.`;
+          markLimited(folder, matchLimit);
+          break;
+        }
+        seen.add(file.path);
+        entries.push({ path: file.path, name: file.name, labels: fileLabels, status: "available", file });
+      }
+      if (entries.length && !signal.aborted) await send({ type: "matches", entries });
+    }
+
+    async function scanFolder(folder: Folder, worker: NonNullable<ReturnType<Collections["startSourceWorker"]>>) {
+      let request: SourceRequest = {
+        type: "folder", path: folder.path, rootMount: folder.rootMount, includeSubfolders: filter.includeSubfolders,
+        kind: filter.kind, modifiedSince, now,
+      };
+      while (!signal.aborted) {
+        const reason = scanLimit();
+        if (reason) {
+          markLimited(folder, reason);
+          return;
+        }
+        pages++;
+        const reply = await worker.request(request, scanSignal, (batch) => collect(folder, batch));
+        if (!reply) throw new FileError("This folder did not respond. Refresh to retry.");
+        if (reply.type === "error") {
+          await report(folder.path, reply.message);
+          return;
+        }
+        if (reply.type !== "page") throw new FileError("Frost could not scan this folder.");
+        await collect(folder, reply);
+        if (reply.done) return;
+        request = { type: "next" };
+      }
+    }
+
+    await runSourceWorkers(queue.length, async () => {
       let worker: ReturnType<Collections["startSourceWorker"]>;
       try {
-        worker = this.startSourceWorker();
-        if (!worker) throw new FileError("Too many sources are busy. Refresh to retry.");
-        let request: SourceRequest = { type: "folder", path: source, kind: filter.kind, modifiedSince, now };
-        while (!signal.aborted) {
-          const reply = await worker.request(request, signal);
-          if (!reply) throw new FileError("This folder did not respond. Refresh to retry.");
-          if (reply.type === "error") throw new FileError(reply.message);
-          if (reply.type !== "page") throw new FileError("Frost could not scan this folder.");
-
-          const entries: CollectionMatch[] = [];
-          for (const file of reply.files) {
-            const fileLabels = labels[file.path] ?? [];
-            if (seen.has(file.path) || (label && !fileLabels.some((name) => name.toLowerCase() === label))) continue;
-            seen.add(file.path);
-            entries.push({ path: file.path, name: file.name, labels: fileLabels, status: "available", file });
+        while (next < queue.length && !signal.aborted && !scanLimit()) {
+          const folder = queue[next++];
+          try {
+            worker ??= this.startSourceWorker();
+            if (!worker) throw new FileError("Too many sources are busy. Refresh to retry.");
+            await scanFolder(folder, worker);
+          } catch (error) {
+            worker?.stop();
+            worker = undefined;
+            if (signal.aborted) return;
+            if (deadline?.aborted) markLimited(folder, timeLimit);
+            else await report(folder.path, errorMessage(error));
           }
-          if (entries.length && !signal.aborted) await send({ type: "matches", entries });
-          if (reply.done) return;
-          request = { type: "next" };
         }
-      } catch (error) {
-        if (!signal.aborted) await send({ type: "folder-error", folder: { path: source, message: errorMessage(error) } });
       } finally {
         worker?.stop();
       }
-    }, signal);
+    });
+    signal.throwIfAborted();
+    const reason = scanLimit();
+    if (reason) {
+      for (const folder of queue.slice(next)) markLimited(folder, reason);
+    }
+    for (const [root, message] of limited) {
+      signal.throwIfAborted();
+      await report(root, message);
+    }
   }
 
   saveFilter(id: string | undefined, input: Record<string, unknown>, authorize: () => void) {
@@ -325,7 +422,9 @@ export class Collections {
         input.folders.some((source) => typeof source !== "string" || !source.trim()))
       throw new FileError("Choose at least one folder.");
     const folders = [...new Set(input.folders.map((source: string) => this.files.expand(source)))];
-    const { kind, modifiedWithinDays, label } = input;
+    const { includeSubfolders, kind, modifiedWithinDays, label } = input;
+    if (includeSubfolders !== undefined && typeof includeSubfolders !== "boolean")
+      throw new FileError("Include subfolders must be on or off.");
     if (!isFilterKind(kind)) throw new FileError("Choose a file kind.");
     if (!isFilterDays(modifiedWithinDays)) throw new FileError("Enter a positive whole number of days.");
     if (label !== undefined && !isLabelName(label)) throw new FileError("Choose an existing label.");
@@ -338,7 +437,10 @@ export class Collections {
       if (labelKey && previous?.label?.toLowerCase() !== labelKey &&
           !Object.values(labels).some((names) => names.some((value) => value.toLowerCase() === labelKey)))
         throw new FileError("Choose an existing label.");
-      const filter = { id: id ?? randomUUID(), name, folders, kind, modifiedWithinDays, label };
+      const filter = {
+        id: id ?? randomUUID(), name, folders, includeSubfolders: includeSubfolders ?? previous?.includeSubfolders ?? false,
+        kind, modifiedWithinDays, label,
+      };
       if (previous) filters[filters.indexOf(previous)] = filter;
       else filters.push(filter);
       return filter;

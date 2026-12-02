@@ -25,6 +25,7 @@ export function CollectionFilterDialog({ action, folderChoices, labels, saved, d
   const deleting = action.type === "delete";
   const [name, setName] = useState(filter?.name ?? "");
   const [folders, setFolders] = useState(filter?.folders ?? []);
+  const [includeSubfolders, setIncludeSubfolders] = useState(filter?.includeSubfolders ?? false);
   const [folderPath, setFolderPath] = useState("");
   const [kind, setKind] = useState<NonNullable<CollectionFilterSettings["kind"]> | "">(filter?.kind ?? "");
   const [days, setDays] = useState(filter?.modifiedWithinDays?.toString() ?? "");
@@ -71,7 +72,7 @@ export function CollectionFilterDialog({ action, folderChoices, labels, saved, d
         deleted(action.filter.id);
       } else {
         saved(await api.saveCollectionFilter({
-          name, folders: selected, kind: kind || undefined, modifiedWithinDays, label: label || undefined,
+          name, folders: selected, includeSubfolders, kind: kind || undefined, modifiedWithinDays, label: label || undefined,
         }, filter?.id));
       }
       close();
@@ -88,7 +89,7 @@ export function CollectionFilterDialog({ action, folderChoices, labels, saved, d
         <DialogTitle>{deleting ? "Delete saved filter?" : filter ? "Edit saved filter" : "New saved filter"}</DialogTitle>
         <DialogDescription>
           {deleting ? `Delete the saved filter “${filter?.name}”.`
-            : "Matches files directly inside the selected folders. Each file must match every rule you set."}
+            : "Each file must match every rule you set."}
         </DialogDescription>
         <form onSubmit={submit}>
           {!deleting && (
@@ -140,6 +141,10 @@ export function CollectionFilterDialog({ action, folderChoices, labels, saved, d
                   </label>
                   <Button size="sm" variant="outline" type="button" disabled={!draftPath || busy} onClick={addFolder}>Add folder</Button>
                 </div>
+                <label className="mt-2 flex min-h-6 items-center gap-2 text-(--text)">
+                  <input type="checkbox" className="accent-(--accent)" checked={includeSubfolders} onChange={(event) => setIncludeSubfolders(event.target.checked)} />
+                  Include subfolders
+                </label>
               </fieldset>
               <label className="dialog-field">
                 File kind
