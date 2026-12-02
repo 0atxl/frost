@@ -44,9 +44,25 @@ function checkVersion(expected: BigIntStats, actual: BigIntStats, file: string) 
       expected.mtimeNs !== actual.mtimeNs || expected.ctimeNs !== actual.ctimeNs ||
       expected.nlink !== actual.nlink) changed(file);
 }
+function checkClaim(before: BigIntStats, after: BigIntStats, file: string) {
+  // rename changes ctime. The pre-rename handle stays open across the claim,
+  // so its inode cannot be recycled. Check contents separately at the new name.
+  if (!sameInode(before, after) || before.uid !== after.uid || before.gid !== after.gid ||
+      before.size !== after.size || before.mtimeNs !== after.mtimeNs ||
+      before.nlink !== after.nlink) changed(file);
+}
 async function checkBinding(node: Pinned) {
   if (await fs.readlink(fdPath(node.handle)) !== node.location ||
       !sameInode(node.stat, await fs.lstat(node.location, big))) changed(node.location);
+}
+async function otherName(handle: fs.FileHandle, expectedPath: string) {
+  try {
+    const current = await fs.readlink(fdPath(handle));
+    if (current === expectedPath) return;
+    const held = await handle.stat(big);
+    const named = await fs.lstat(current, big);
+    if (held.dev === named.dev && held.ino === named.ino) return current;
+  } catch { /* An unlinked entry or a further rename can leave no known path. */ }
 }
 async function pin<T>(at: string, file: string, parentMount: string | undefined, work: (node: Pinned) => Promise<T>) {
   return withHandle(await fs.open(at, pathFlags), async (handle) => {
@@ -70,6 +86,43 @@ function withFolder<T>(file: string, work: (node: Pinned) => Promise<T>) {
     return work(node);
   });
 }
+async function checkHoldingMount(parent: Pinned) {
+  const mounts = await fs.readFile("/proc/self/mountinfo", "utf8");
+  const row = mounts.split("\n").find((line) => line.startsWith(`${parent.mount} `));
+  const fields = row?.split(" - ")[1]?.split(" ");
+  if (!fields?.[2]) throw new FileError(`Could not identify the source mount at ${parent.location}.`);
+  const [type, , options] = fields;
+  const flags = new Set(options.split(","));
+  // A displayed mode of 0700 is insufficient on a mount that bypasses it
+  // for other users, or an SMB share that synthesizes the Unix permissions.
+  const sharedFuse = /^fuse(?:blk)?(?:\.|$)/.test(type) && flags.has("allow_other");
+  const smb = type === "cifs" || type === "smb3";
+  if ((sharedFuse && !flags.has("default_permissions")) ||
+      (smb && (flags.has("noperm") || !(flags.has("unix") || flags.has("posix")))))
+    throw new FileError(`Frost cannot establish owner-only staging on the mount at ${parent.location}.`);
+}
+async function withHoldingFolder<T>(source: Entry, work: (holding: Pinned) => Promise<T>) {
+  const uid = process.geteuid!();
+  const name = `.frost-transfer-hold-${uid}`;
+  const entry = { parent: source.parent, name: source.name === name ? `${name}-2` : name };
+  await checkBinding(entry.parent);
+  await checkHoldingMount(entry.parent);
+  try {
+    await fs.mkdir(anchored(entry), { mode: 0o700 });
+  } catch (error) {
+    if (codeOf(error) !== "EEXIST")
+      throw new FileError(`Could not create a private holding folder at ${location(entry)}. ${errorMessage(error)}`);
+  }
+  // Reuse the folder. Its own name is in a public parent and may have been
+  // replaced. Only fresh, no-replace claims *inside* this pinned folder are
+  // disposable. Never sweep existing entries, which may be recovery copies.
+  return withEntry(entry, async (holding) => {
+    if (!holding.stat.isDirectory() || holding.stat.uid !== BigInt(uid) ||
+        (holding.stat.mode & 0o777n) !== 0o700n)
+      throw new FileError(`Frost needs an owner-only holding folder at ${holding.location}.`);
+    return work(holding);
+  });
+}
 async function names(node: Pinned) {
   const raw = await fs.readdir(fdPath(node.handle), { encoding: "buffer" });
   return raw.map((bytes) => {
@@ -78,6 +131,15 @@ async function names(node: Pinned) {
       throw new FileError(`A filename in ${node.location} cannot be represented exactly.`);
     return name;
   });
+}
+
+async function openUnnamed(parent: Pinned) {
+  try {
+    return await fs.open(fdPath(parent.handle), 0o20000000 | constants.O_DIRECTORY | constants.O_WRONLY, 0o600);
+  } catch (error) {
+    if (!["EOPNOTSUPP", "ENOTSUP", "EISDIR", "EINVAL", "ENOSYS"].includes(codeOf(error) ?? "")) throw error;
+    return undefined;
+  }
 }
 
 interface Snapshot {
@@ -102,7 +164,7 @@ class ItemCopy {
   bytes = 0;
   entries = 0;
   created = false;
-  temporaryLeft?: string;
+  readonly inspectPaths = new Set<string>();
   removed = 0;
   removing = "";
   // Removing one hard link changes the ctime/link count of its surviving names.
@@ -149,31 +211,20 @@ class ItemCopy {
     const temporary = await fs.mkdtemp(path.join(fdPath(dest.parent.handle), ".frost-transfer-"));
     const staging = { parent: dest.parent, name: path.basename(temporary) };
     let published = false;
-    let discarded = false;
     try {
       await withEntry(staging, async (held) => {
-        try {
-          if (!held.stat.isDirectory() || (await names(held)).length) changed(held.location);
-          await this.control?.checkpoint();
-          if (!await this.rename(staging, dest, held)) throw new FileError("The destination mount changed.");
-          published = true;
-          if (top) this.created = true;
-          const output = { ...held, location: location(dest) };
-          await checkBinding(output);
-          await fill(output);
-        } finally {
-          if (!published) {
-            await checkBinding(held);
-            await fs.rmdir(anchored(staging));
-            discarded = true;
-          }
-        }
+        if (!held.stat.isDirectory() || (await names(held)).length) changed(held.location);
+        await this.control?.checkpoint();
+        if (!await this.rename(staging, dest, held)) throw new FileError("The destination mount changed.");
+        published = true;
+        if (top) this.created = true;
+        const output = { ...held, location: location(dest) };
+        await checkBinding(output);
+        await fill(output);
       });
     } catch (error) {
-      if (!published && !discarded) {
-        this.temporaryLeft = location(staging);
-        throw new FileError(`Inspect the temporary folder at ${this.temporaryLeft}. ${errorMessage(error)}`);
-      }
+      // Even an empty staging directory can have been replaced at this name.
+      if (!published) this.inspectPaths.add(location(staging));
       if (!top && error instanceof NameConflict) changed(location(dest));
       throw error;
     }
@@ -202,8 +253,42 @@ class ItemCopy {
         snapshot.output = await fs.lstat(at, big);
       } else {
         await withHandle(await fs.open(fdPath(node.handle), "r"), async (input) => {
-          const output = await this.create(top, () => fs.open(at, "wx", 0o600));
-          await withHandle(output, (file) => this.copyFile(input, file, node, dest, snapshot, top));
+          // Closing an unpublished O_TMPFILE discards exactly this output.
+          const unnamed = this.control && await openUnnamed(dest.parent);
+          const output = unnamed ?? await this.create(top, () => fs.open(at, "wx", 0o600));
+          await withHandle(output, async (file) => {
+            try {
+              await this.copyFile(input, file, node, dest, snapshot, Boolean(unnamed));
+            } catch (error) {
+              if (error instanceof OperationCanceled) {
+                if (unnamed) {
+                  // A different program may have created the destination
+                  // while our unfinished copy still had no name.
+                  const occupied = await fs.lstat(at).then(() => true, (e) => codeOf(e) !== "ENOENT");
+                  if (occupied) this.inspectPaths.add(location(dest));
+                } else {
+                  this.inspectPaths.add(location(dest));
+                  const held = await otherName(file, location(dest));
+                  if (held) this.inspectPaths.add(held);
+                }
+              }
+              throw error;
+            }
+            if (unnamed) {
+              await checkBinding(dest.parent);
+              await this.control?.checkpoint();
+              const publisher = startRenames(file.fd);
+              try {
+                await publisher.link(dest);
+                if (top) this.created = true;
+              } catch (error) {
+                if (!top && error instanceof NameConflict) changed(location(dest));
+                throw error;
+              } finally { publisher.close(); }
+              // Publication adds a link and changes ctime.
+              snapshot.output = await file.stat(big);
+            }
+          });
         });
       }
       checkVersion(snapshot.source, await fs.lstat(anchored(source), big), node.location);
@@ -212,66 +297,52 @@ class ItemCopy {
   }
 
   private async copyFile(input: fs.FileHandle, output: fs.FileHandle, node: Pinned, dest: Entry,
-    snapshot: Snapshot, top: boolean) {
+    snapshot: Snapshot, unnamed: boolean) {
     const at = anchored(dest);
     const hash = this.moving ? createHash("sha256") : undefined;
     const buffer = Buffer.allocUnsafe(chunkSize);
     let written = 0n;
     let before = await output.stat(big);
-    try {
-      while (written < node.stat.size) {
-        if (this.control && this.control.state !== "active") {
-          await this.control.checkpoint();
-          checkVersion(before, await fs.lstat(at, big), location(dest));
-          await checkBinding(dest.parent);
-        }
-        const left = node.stat.size - written;
-        const { bytesRead } = await input.read(buffer, 0, Number(left < BigInt(chunkSize) ? left : BigInt(chunkSize)));
-        if (!bytesRead) changed(node.location);
-        hash?.update(buffer.subarray(0, bytesRead));
-        let offset = 0;
-        while (offset < bytesRead) {
-          const { bytesWritten } = await output.write(buffer, offset, bytesRead - offset);
-          if (!bytesWritten) throw new FileError("The destination stopped accepting data.");
-          written += BigInt(bytesWritten);
-          offset += bytesWritten;
-          this.advance(bytesWritten);
-        }
-        before = await output.stat(big);
+    while (written < node.stat.size) {
+      if (this.control && this.control.state !== "active") {
+        await this.control.checkpoint();
+        if (!unnamed) checkVersion(before, await fs.lstat(at, big), location(dest));
+        await checkBinding(dest.parent);
       }
-      await this.control?.checkpoint();
-      if ((await input.read(buffer, 0, 1)).bytesRead || before.size !== written) changed(node.location);
-      checkVersion(before, await fs.lstat(at, big), location(dest));
-      await output.chmod(Number(node.stat.mode & 0o7777n));
-      if (this.moving) {
-        await output.utimes(node.stat.atime, node.stat.mtime);
-        await output.sync();
+      const left = node.stat.size - written;
+      const { bytesRead } = await input.read(buffer, 0, Number(left < BigInt(chunkSize) ? left : BigInt(chunkSize)));
+      if (!bytesRead) changed(node.location);
+      hash?.update(buffer.subarray(0, bytesRead));
+      let offset = 0;
+      while (offset < bytesRead) {
+        const { bytesWritten } = await output.write(buffer, offset, bytesRead - offset);
+        if (!bytesWritten) throw new FileError("The destination stopped accepting data.");
+        written += BigInt(bytesWritten);
+        offset += bytesWritten;
+        this.advance(bytesWritten);
       }
-      snapshot.hash = hash?.digest();
-      snapshot.output = await output.stat(big);
-    } catch (error) {
-      if (error instanceof OperationCanceled) {
-        // Discard only our unchanged unfinished file. Leave other
-        // contents, including completed children, available for review.
-        try {
-          checkVersion(before, await fs.lstat(at, big), location(dest));
-          await checkBinding(dest.parent);
-          await fs.unlink(at);
-          if (top) this.created = false;
-        } catch { /* Report the partial destination. */ }
-      }
-      throw error;
+      before = await output.stat(big);
     }
+    await this.control?.checkpoint();
+    if ((await input.read(buffer, 0, 1)).bytesRead || before.size !== written) changed(node.location);
+    if (!unnamed) checkVersion(before, await fs.lstat(at, big), location(dest));
+    await output.chmod(Number(node.stat.mode & 0o7777n));
+    if (this.moving) {
+      await output.utimes(node.stat.atime, node.stat.mtime);
+      await output.sync();
+    }
+    snapshot.hash = hash?.digest();
+    snapshot.output = await output.stat(big);
   }
 
-  private async checkContents(entry: Entry, node: Pinned, tree: Snapshot, hashFiles: boolean) {
+  private async checkContents(entry: Entry, node: Pinned, tree: Snapshot, hashFiles: boolean, filePath = node.location) {
     if (tree.children) {
       const current = await names(node);
       if (current.length !== tree.children.size || current.some((name) => !tree.children!.has(name)))
-        changed(node.location);
+        changed(filePath);
     } else if (tree.link !== undefined) {
       const link = await fs.readlink(anchored(entry), { encoding: "buffer" });
-      if (!tree.link.equals(link)) changed(node.location);
+      if (!tree.link.equals(link)) changed(filePath);
     } else if (hashFiles) {
       const hash = createHash("sha256");
       await withHandle(await fs.open(fdPath(node.handle), "r"), async (file) => {
@@ -280,13 +351,13 @@ class ItemCopy {
         while (total < node.stat.size) {
           await this.control?.checkpoint();
           const { bytesRead } = await file.read(buffer, 0, buffer.length);
-          if (!bytesRead) changed(node.location);
+          if (!bytesRead) changed(filePath);
           total += BigInt(bytesRead);
           hash.update(buffer.subarray(0, bytesRead));
         }
-        if (total !== node.stat.size || (await file.read(buffer, 0, 1)).bytesRead) changed(node.location);
+        if (total !== node.stat.size || (await file.read(buffer, 0, 1)).bytesRead) changed(filePath);
       });
-      if (!tree.hash!.equals(hash.digest())) changed(node.location);
+      if (!tree.hash!.equals(hash.digest())) changed(filePath);
     }
   }
 
@@ -306,39 +377,91 @@ class ItemCopy {
     }));
   }
 
-  async remove(source: Entry, dest: Entry, tree: Snapshot): Promise<void> {
-    this.removing = location(source);
+  private async reportClaim(slot: Entry) {
+    const parent = await fs.readlink(fdPath(slot.parent.handle)).catch(() => slot.parent.location);
+    this.inspectPaths.add(path.join(parent, slot.name));
+  }
+
+  private async claim(source: Entry, input: Pinned, holding: Pinned, originalPath: string) {
+    const slot = { parent: holding, name: randomUUID() };
+    try {
+      if (!await this.rename(source, slot, input)) throw new FileError("The holding folder is on a different filesystem.");
+      return slot;
+    } catch (error) {
+      if (error instanceof NameConflict) throw new FileError(`The holding name for ${originalPath} is occupied.`);
+      // A lost worker reply can leave a successful claim on disk.
+      const mayExist = await fs.lstat(anchored(slot)).then(() => true, (e) => codeOf(e) !== "ENOENT");
+      if (mayExist) await this.reportClaim(slot);
+      throw new FileError(`Could not claim ${originalPath}. ${errorMessage(error)}`);
+    }
+  }
+
+  private async restore(slot: Entry, original: Entry, originalPath: string, cause: unknown) {
+    try {
+      // Restore the entry actually captured, even when it was a replacement.
+      // A newly occupied original name always wins.
+      const restored = await withEntry(slot, (held) => this.rename(slot, original, held));
+      if (!restored) throw new FileError("The source mount changed.");
+    } catch (error) {
+      await this.reportClaim(slot);
+      const reason = error instanceof NameConflict ? "The name is occupied." : errorMessage(error);
+      throw new FileError(`${errorMessage(cause)} Frost could not return the claimed entry to ${originalPath}. ${reason}`);
+    }
+  }
+
+  async remove(source: Entry, dest: Entry, tree: Snapshot, holding: Pinned, originalPath: string): Promise<void> {
+    this.removing = originalPath;
     await this.control?.checkpoint();
     await withEntry(source, (input) => withEntry(dest, async (output) => {
       const key = `${tree.source.dev}:${tree.source.ino}`;
       const expected = this.unlinked.get(key) ?? tree.source;
-      checkVersion(expected, input.stat, input.location);
+      checkVersion(expected, input.stat, originalPath);
       checkVersion(tree.output!, output.stat, output.location);
-      if (tree.children) {
-        for (const [name, child] of tree.children)
-          await this.remove({ parent: input, name }, { parent: output, name }, child);
-      }
-      this.removing = input.location;
-      do {
-        await this.control?.checkpoint();
-        await checkBinding(input);
-        await checkBinding(output);
-        checkVersion(tree.output!, await fs.lstat(anchored(dest), big), output.location);
-        const current = await fs.lstat(anchored(source), big);
-        // Removing our own children changed folder timestamps. rmdir still
-        // rejects any newly added contents, even after this identity check.
-        if (tree.children?.size) {
-          if (!sameInode(expected, current)) changed(input.location);
-        } else checkVersion(expected, current, input.location);
-      } while (this.control && this.control.state !== "active");
-      if (tree.children) await fs.rmdir(anchored(source));
-      else await fs.unlink(anchored(source));
-      this.removed++;
-      if (!tree.children && expected.nlink > 1n) {
-        const after = await input.handle.stat(big);
-        if (after.nlink !== expected.nlink - 1n || after.size !== expected.size ||
-            after.mtimeNs !== expected.mtimeNs || after.mode !== expected.mode) changed(input.location);
-        this.unlinked.set(key, after);
+
+      await this.control?.checkpoint();
+      const slot = await this.claim(source, input, holding, originalPath);
+      let removed = false;
+      try {
+        await withEntry(slot, async (held) => {
+          checkClaim(input.stat, held.stat, originalPath);
+          await this.checkContents(slot, held, tree, true, originalPath);
+          // A writer can still hold a directory descriptor from before the
+          // claim. Move each child into its own private slot before deletion.
+          for (const [name, child] of tree.children ?? [])
+            await this.remove({ parent: held, name }, { parent: output, name }, child, holding, path.join(originalPath, name));
+
+          this.removing = originalPath;
+          do {
+            await this.control?.checkpoint();
+            await checkBinding(held);
+            await checkBinding(output);
+            checkVersion(tree.output!, await fs.lstat(anchored(dest), big), output.location);
+            const current = await held.handle.stat(big);
+            if (tree.children?.size) {
+              // Our child claims changed the folder's timestamps and link count.
+              // rmdir below will refuse a late addition through an open descriptor.
+              if (!sameInode(held.stat, current)) changed(originalPath);
+            } else checkVersion(held.stat, current, originalPath);
+          } while (this.control && this.control.state !== "active");
+
+          if (tree.children) await fs.rmdir(anchored(slot));
+          else await fs.unlink(anchored(slot));
+          removed = true;
+          this.removed++;
+          if (!tree.children && expected.nlink > 1n) {
+            const after = await held.handle.stat(big);
+            if (after.nlink !== expected.nlink - 1n || after.size !== expected.size ||
+                after.mtimeNs !== expected.mtimeNs || after.mode !== expected.mode) changed(originalPath);
+            this.unlinked.set(key, after);
+          }
+        });
+      } catch (error) {
+        if (!removed) {
+          await this.restore(slot, source, originalPath, error);
+          if (originalPath === this.removing && !(error instanceof OperationCanceled))
+            throw new FileError(`${errorMessage(error)} Frost returned the claimed entry to its source folder as “${source.name}”.`);
+        }
+        throw error;
       }
     }));
   }
@@ -413,6 +536,7 @@ async function transferItem(files: FileSystem, batch: TransferBatch, input: stri
     const name = index === 1 ? source.name : numbered(source.name, node.stat.isDirectory(), index);
     const dest = { parent: to, name };
     const target = files.expand(location(dest));
+    let copied = false;
     let cleaning = false;
     publish({ destination: target });
     try {
@@ -441,6 +565,7 @@ async function transferItem(files: FileSystem, batch: TransferBatch, input: stri
         publish({ phase: "running", totalBytes: Number.isSafeInteger(copy.bytes) ? copy.bytes : null });
       }
       await copy.copy(source, dest, tree);
+      copied = true;
       if (moving) {
         publish({ transferStep: "verifying" });
         await syncDirectory(to);
@@ -448,15 +573,32 @@ async function transferItem(files: FileSystem, batch: TransferBatch, input: stri
         // A late sibling may have taken minutes to hash. Recheck the entire
         // manifest once more before making the first destructive change.
         await copy.verify(source, dest, tree, false);
-        await checkMounts(node.location);
         cleaning = true;
+        await checkMounts(node.location);
         publish({ transferStep: "removing" });
-        await copy.remove(source, dest, tree);
+        await control?.checkpoint();
+        await withHoldingFolder(source, (holding) => copy.remove(source, dest, tree!, holding, node.location));
       }
       if (inPlace) (result.copiedInPlace ??= []).push(input);
       return moving ? "moved" : "copied";
     } catch (error) {
-      if (copy.temporaryLeft) (result.partialPaths ??= []).push(copy.temporaryLeft);
+      const inspectPaths = [...copy.inspectPaths];
+      copy.inspectPaths.clear();
+      if (inspectPaths.length) (result.partialPaths ??= []).push(...inspectPaths);
+      if (cleaning) {
+        const sourceState = await remainingPath(source, node.stat);
+        const outputState = await remainingPath(dest, tree!.output!);
+        const movedSource = await otherName(node.handle, node.location);
+        result.errors.push({ path: input, message:
+          `Copy verified at ${target}. Frost removed ${copy.removed} of ${copy.entries} source entries. ` +
+          `Cleanup stopped at ${copy.removing || node.location}. ${errorMessage(error)} ${sourceState} ${outputState}` +
+          (movedSource && !inspectPaths.includes(movedSource) ? ` The original source is now at ${movedSource}.` : "") +
+          (inspectPaths.length ? ` Inspect ${inspectPaths.join(", ")} for recovery.` : "") });
+        if (error instanceof OperationCanceled || control?.cancellation.signal.aborted) throw new OperationCanceled();
+        return false;
+      }
+      if (inspectPaths.length) result.errors.push({ path: input, message:
+        `Transfer from ${node.location} to ${target}. Inspect ${inspectPaths.join(", ")}.` });
       if (error instanceof NameConflict) {
         if (index === 1) {
           const choice = await batch.conflict(node.location, dest);
@@ -467,21 +609,15 @@ async function transferItem(files: FileSystem, batch: TransferBatch, input: stri
           }
           await checkMounts(node.location);
         }
+        if (progress.processedBytes) publish({ processedBytes: 0 });
         continue;
       }
-      if (cleaning) {
-        const sourceState = await remainingPath(source, node.stat);
-        const outputState = await remainingPath(dest, tree!.output!);
-        result.errors.push({ path: input, message:
-          `Copy verified at ${target}. Frost removed ${copy.removed} of ${copy.entries} source entries. ` +
-          `Cleanup stopped at ${copy.removing || node.location}. ${errorMessage(error)} ${sourceState} ${outputState}` });
-        if (error instanceof OperationCanceled) throw error;
-        return false;
-      }
       if (copy.created) {
-        (result.partialPaths ??= []).push(target);
-        if (!(error instanceof OperationCanceled))
-          throw new FileError(`Copy stopped before source cleanup. Inspect ${node.location} and ${target}. ${errorMessage(error)}`);
+        if (!inspectPaths.includes(target)) (result.partialPaths ??= []).push(target);
+        const outcome = copied ? "Copy finished. Verification did not finish." : "Copy stopped before source cleanup.";
+        const message = `${outcome} Inspect ${node.location} and ${target}. ${errorMessage(error)}`;
+        if (!(error instanceof OperationCanceled)) throw new FileError(message);
+        if (!inspectPaths.length || copied) result.errors.push({ path: input, message });
       }
       throw error;
     }
@@ -628,11 +764,8 @@ export function saveGeneratedCopy(files: FileSystem, parent: string, authorize: 
       };
       // Linux O_TMPFILE stages on the destination mount without a name that
       // cleanup could accidentally remove after another process replaces it.
-      let temporary: fs.FileHandle;
-      try {
-        temporary = await fs.open(fdPath(dest.handle), 0o20000000 | constants.O_DIRECTORY | constants.O_WRONLY, 0o600);
-      } catch (error) {
-        if (!["EOPNOTSUPP", "ENOTSUP", "EISDIR", "EINVAL", "ENOSYS"].includes(codeOf(error) ?? "")) throw error;
+      const temporary = await openUnnamed(dest);
+      if (!temporary) {
         if (atomic) return publishStagedCopy(dest, publish);
         return publishCopy(files, dest, name, stemSuffix, authorize, (entry) => writeNamedCopy(entry, data));
       }
