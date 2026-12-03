@@ -81,6 +81,7 @@ export class DesktopFiles {
         errors: [],
         trashIds: [],
       };
+      const committed = new Map<string, string>();
       for (const target of targets) {
         const input = typeof target === "string" ? target : target.path;
         try {
@@ -92,21 +93,30 @@ export class DesktopFiles {
             if (!identity) throw new FileError("This item cannot be moved to Trash.");
             selection = { path: source, identity };
           }
-          const id = await withDeletionTarget(this.files, selection, (parent, entry) => {
+          const token = await withDeletionTarget(this.files, selection, (parent, entry) => {
             authorize();
-            return desktop<string | null>("trash", {
+            return desktop<string>("trash", {
               path: entry.location,
               parent: [String(parent.stat.dev), String(parent.stat.ino)],
               entry: [String(entry.stat.dev), String(entry.stat.ino), String(entry.stat.ctimeNs)],
             });
           });
           result.completed.push(input);
-          if (id) result.trashIds!.push(id);
+          committed.set(token, selection.path);
         } catch (error) {
           result.errors.push({
             path: input,
             message: errorMessage(error),
           });
+        }
+      }
+      if (committed.size) {
+        // GVfs can refresh its listing after the payload has already committed.
+        // A missing Undo ID must never turn a completed move into a failure.
+        const items = await desktop<TrashEntry[]>("list-trash").catch(() => []);
+        for (const item of items) {
+          const token = item.id.slice(-32);
+          if (committed.get(token) === item.originalPath) result.trashIds!.push(item.id);
         }
       }
       return result;

@@ -86,7 +86,7 @@ import { Preview } from "./components/preview";
 import { QuickView } from "./components/quick-view";
 import { Miniplayer } from "./components/miniplayer";
 import { ConversionDialog } from "./components/conversion-dialog";
-import { FileEditor } from "./components/file-editor";
+import { FileEditor, type DraftMemory } from "./components/file-editor";
 import { ChangeKey } from "./components/change-key";
 import { OpenWithSubmenu } from "./components/open-with";
 import { ViewOptions } from "./components/view-options";
@@ -142,10 +142,12 @@ function isEditable(target: EventTarget | null) {
 }
 
 export function App({
+  draftMemory,
   onLock,
   idleMinutes,
   onIdleChange,
 }: {
+  draftMemory: DraftMemory;
   onLock: () => Promise<void>;
   idleMinutes: number;
   onIdleChange: (minutes: number) => Promise<void>;
@@ -232,11 +234,11 @@ export function App({
   const [shelfOpen, setShelfOpen] = useState(false);
   const [collectionAction, setCollectionAction] = useState<CollectionAction | null>(null);
   const [conversion, setConversion] = useState<{ files: FileEntry[]; clean: boolean; readOnly: boolean } | null>(null);
-  const [editor, setEditor] = useState<FileEntry | null>(null);
+  const [editor, setEditor] = useState<FileEntry | null>(() => draftMemory.current?.file ?? null);
   const browsingFiles = !showTrash && !showCollections && !analyzing;
   const shelfDestination = browsingFiles && listing && !listing.readOnly ? listing.path : undefined;
   const { transferTooLarge, zipTooLarge } = useMemo(
-    () => shelfRequestLimits([...shelf.keys()], shelfDestination ?? ""),
+    () => shelfRequestLimits([...shelf.keys()], shelfDestination ?? "", [...shelf.values()].map((file) => file.deletionIdentity ?? "")),
     [shelf, shelfDestination],
   );
   const collections = useCollections(
@@ -253,7 +255,7 @@ export function App({
     pathRef = useRef<HTMLInputElement>(null),
     searchRef = useRef<HTMLInputElement>(null),
     lastSelected = useRef<string | null>(null),
-    pendingSelection = useRef<{ path: string; name: string; reveal?: boolean; waitForEntry?: boolean } | null>(null);
+    pendingSelection = useRef<{ path: string; name: string; deletionIdentity?: string; reveal?: boolean; waitForEntry?: boolean } | null>(null);
   const listedPath = listing?.path;
   const browserView = useRef<{ directory: string } | null>(null);
   useLayoutEffect(() => {
@@ -345,16 +347,16 @@ export function App({
       }
     },
     onListing: (data, current) => {
-      const paths = new Set(data.entries.map((entry) => entry.path));
+      const identities = new Map(data.entries.map((file) => [file.path, file.deletionIdentity]));
       const pending = pendingSelection.current;
       // A listing requested before the screenshot write may still arrive first.
-      const reveal = pending?.waitForEntry && !paths.has(pending.path) ? null : pending;
+      const reveal = pending?.waitForEntry && !identities.has(pending.path) ? null : pending;
       setListing((previous) => current() ? data : previous);
       setLoading(false);
       setError("");
       setRefreshError("");
       if (reveal) pendingSelection.current = null;
-      if (reveal && paths.has(reveal.path)) {
+      if (reveal && identities.has(reveal.path) && (!reveal.deletionIdentity || identities.get(reveal.path) === reveal.deletionIdentity)) {
         setSelected((previous) => current() ? new Set([reveal.path]) : previous);
         lastSelected.current = reveal.path;
         if (reveal.reveal) setRevealPath(reveal.path);
@@ -365,12 +367,15 @@ export function App({
         );
       } else {
         if (reveal?.reveal) toast.error("This item is no longer in the folder.");
+        const previousIdentities = new Map(listing?.entries.map((file) => [file.path, file.deletionIdentity]));
+        const survivingPaths = new Set(data.entries.filter((file) => file.deletionIdentity &&
+          file.deletionIdentity === previousIdentities.get(file.path)).map((file) => file.path));
         setSelected((previous) => {
           if (!current()) return previous;
-          const surviving = [...previous].filter((entry) => paths.has(entry));
+          const surviving = [...previous].filter((entry) => survivingPaths.has(entry));
           return surviving.length === previous.size ? previous : new Set(surviving);
         });
-        if (lastSelected.current && !paths.has(lastSelected.current))
+        if (lastSelected.current && !survivingPaths.has(lastSelected.current))
           lastSelected.current = null;
       }
       writeStorage("frost:last-path", data.path);
@@ -719,8 +724,8 @@ export function App({
       }
       setShelf((current) => {
         const next = new Map(current);
-        for (const { name, path, kind } of additions) {
-          if (!next.has(path)) next.set(path, { name, path, kind });
+        for (const { name, path, kind, deletionIdentity } of additions) {
+          if (!next.has(path)) next.set(path, { name, path, kind, deletionIdentity });
         }
         return next;
       });
@@ -884,9 +889,12 @@ export function App({
       const ids = result.trashIds;
       const count = result.completed.length;
       if (count) {
+        const withoutUndo = count - (ids?.length ?? 0);
         const verb = dialog.permanent ? "permanently deleted" : "moved to Trash";
         toast.success(`${count} ${count === 1 ? "item" : "items"} ${verb}`, {
-          action: ids?.length ? { label: "Undo", onClick: () => void restoreItems(ids) } : undefined,
+          description: !dialog.permanent && withoutUndo > 0
+            ? `Open Trash to restore ${withoutUndo === 1 ? "one item" : `${withoutUndo} items`} without an Undo shortcut.` : undefined,
+          action: ids?.length ? { label: ids.length === count ? "Undo" : `Undo ${ids.length}`, onClick: () => void restoreItems(ids) } : undefined,
           duration: ids?.length ? 12000 : 4000,
         });
       }
@@ -902,8 +910,10 @@ export function App({
       usage.rescan(targets.map(({ path }) => path));
     }
   }
-  async function transfer(paths: string[], destination: string, mode: "copy" | "move", origin: "browser" | "shelf" = "browser") {
+  async function transfer(entries: Pick<FileEntry, "path" | "deletionIdentity">[], destination: string, mode: "copy" | "move", origin: "browser" | "shelf" = "browser") {
     if (transferRequest.current) return;
+    const identities = new Map(entries.map((file) => [file.path, file.deletionIdentity]));
+    const paths = [...identities.keys()];
     const request = new AbortController();
     transferRequest.current = request;
     const activity = operations.start(mode, paths, destination);
@@ -923,7 +933,7 @@ export function App({
       const done = new Set(completed);
       setClipboard((old) => {
         if (old?.id !== cutId) return old;
-        const remaining = old.files.filter((file) => !done.has(file.path));
+        const remaining = old.files.filter((file) => !done.has(file.path) || identities.get(file.path) !== file.deletionIdentity);
         return remaining.length ? { ...old, files: remaining } : null;
       });
     };
@@ -932,7 +942,7 @@ export function App({
       const result = await api.transfer(paths, destination, mode, activity.onProgress, request.signal, (source, moved) => {
         activity.onCompleted(source);
         if (mode === "move") confirm([source], moved ? [source] : []);
-      }, origin === "shelf");
+      }, origin === "shelf", paths.map((path) => identities.get(path) ?? ""));
       if (mode === "move") {
         const copies = new Set(result.copiedInPlace);
         confirm(result.completed, result.completed.filter((source) => !copies.has(source)));
@@ -957,7 +967,7 @@ export function App({
   }
   async function pasteFiles() {
     if (!browsingFiles || !clipboard || busy || !listing || listing.readOnly) return;
-    await transfer(clipboard.files.map((file) => file.path), currentPath, clipboard.mode);
+    await transfer(clipboard.files, currentPath, clipboard.mode);
   }
   async function pasteScreenshot(png: File, destination: string) {
     const view = browserView.current;
@@ -978,7 +988,7 @@ export function App({
     const dialog = editDialog;
     if (dialog.type === "move") {
       setEditDialog(null);
-      await transfer(dialog.files.map((file) => file.path), dialog.value.trim(), "move");
+      await transfer(dialog.files, dialog.value.trim(), "move");
       return;
     }
     setBusy("Saving changes");
@@ -987,7 +997,7 @@ export function App({
       if (dialog.type === "folder") {
         const file = await api.mkdir(currentPath, dialog.value.trim());
         toast.success("Folder created");
-        setSelected(new Set([file.path]));
+        pendingSelection.current = file;
       }
       if (dialog.type === "rename") {
         const file = await api.rename(
@@ -995,7 +1005,7 @@ export function App({
           dialog.value.trim(),
         );
         toast.success("File renamed");
-        setSelected(new Set([file.path]));
+        pendingSelection.current = file;
       }
       setEditDialog(null);
       refresh();
@@ -2175,7 +2185,7 @@ export function App({
                 const paths = [...shelf.keys()];
                 setShelfOpen(false);
                 if (action === "zip") void archive("compress", paths, shelfDestination);
-                else void transfer(paths, shelfDestination, action, "shelf");
+                else void transfer([...shelf.values()], shelfDestination, action, "shelf");
               }}
               save={() => {
                 setShelfOpen(false);
@@ -2204,7 +2214,8 @@ export function App({
       <OperationDetails operations={operations} />
       <TransferConflictDialog operations={operations} />
       {conversion && <ConversionDialog {...conversion} refresh={refresh} close={() => setConversion(null)} />}
-      {editor && <FileEditor key={editor.path} file={editor} refresh={refresh} close={() => {
+      {editor && <FileEditor key={editor.path} file={editor} draftMemory={draftMemory} refresh={refresh} close={() => {
+        draftMemory.current = null;
         setEditor(null);
         if (browsingFiles) setQuickLook(editor);
       }} />}

@@ -1,8 +1,10 @@
 import * as fs from "node:fs/promises";
 import { constants, type BigIntStats } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { FileError, type FileSystem, errorMessage, readMounts, within } from "./filesystem.js";
+import { FileError, deletionIdentity, type FileSystem, errorMessage, readMounts, within } from "./filesystem.js";
 import type { OperationControl } from "./operation-control.js";
 import { OperationCanceled, type ConflictChoice, type OperationProgress, type ProgressListener } from "../shared/progress.js";
 import type { OperationResult } from "../shared/types.js";
@@ -101,7 +103,7 @@ async function checkHoldingMount(parent: Pinned) {
       (smb && (flags.has("noperm") || !(flags.has("unix") || flags.has("posix")))))
     throw new FileError(`Frost cannot establish owner-only staging on the mount at ${parent.location}.`);
 }
-async function withHoldingFolder<T>(source: Entry, work: (holding: Pinned) => Promise<T>) {
+async function openHoldingFolder<T>(source: Entry, work: (holding: Pinned) => Promise<T>) {
   const uid = process.geteuid!();
   const name = `.frost-transfer-hold-${uid}`;
   const entry = { parent: source.parent, name: source.name === name ? `${name}-2` : name };
@@ -123,6 +125,13 @@ async function withHoldingFolder<T>(source: Entry, work: (holding: Pinned) => Pr
     return work(holding);
   });
 }
+export function withHoldingFolder<T>(statePath: string, source: Entry, work: (holding: Pinned) => Promise<T>) {
+  return withFolder(statePath, (state) => {
+    const sameVolume = state.mount === source.parent.mount && state.stat.dev === source.parent.stat.dev;
+    return openHoldingFolder(sameVolume ? { parent: state, name: "" } : source, work);
+  });
+}
+
 async function names(node: Pinned) {
   const raw = await fs.readdir(fdPath(node.handle), { encoding: "buffer" });
   return raw.map((bytes) => {
@@ -140,6 +149,25 @@ async function openUnnamed(parent: Pinned) {
     if (!["EOPNOTSUPP", "ENOTSUP", "EISDIR", "EINVAL", "ENOSYS"].includes(codeOf(error) ?? "")) throw error;
     return undefined;
   }
+}
+
+function moveGuard(action: "metadata" | "compare" | "unlink", node: Pinned, output: fs.FileHandle,
+  source: Entry, dest: Entry, outputVersion?: bigint) {
+  return new Promise<void>((resolve, reject) => {
+    const child = spawn("/usr/bin/python3", ["-IS", fileURLToPath(new URL("./move_guard.py", import.meta.url))], {
+      stdio: ["pipe", "ignore", "pipe", node.handle.fd, output.fd, source.parent.handle.fd, dest.parent.handle.fd],
+    });
+    let message = "";
+    child.stderr!.setEncoding("utf8").on("data", (part: string) => { message += part; });
+    child.once("error", reject);
+    child.once("close", (code) => code === 0 ? resolve() :
+      reject(new FileError(message.trim() || "The move helper stopped. Inspect the source and destination.")));
+    child.stdin!.on("error", () => {});
+    child.stdin!.end(JSON.stringify({ action, source: source.name, destination: dest.name,
+      destinationPath: location(dest),
+      times: [String(node.stat.atimeNs), String(node.stat.mtimeNs)], version: String(node.stat.ctimeNs),
+      outputVersion: outputVersion?.toString() }));
+  });
 }
 
 interface Snapshot {
@@ -167,8 +195,6 @@ class ItemCopy {
   readonly inspectPaths = new Set<string>();
   removed = 0;
   removing = "";
-  // Removing one hard link changes the ctime/link count of its surviving names.
-  private unlinked = new Map<string, BigIntStats>();
   constructor(private control: OperationControl | undefined, private advance: (n: number) => void,
     private moving: boolean, private destinationParent: Pinned,
     private rename: (source: Entry, dest: Entry, node: Pinned) => Promise<boolean>) {}
@@ -176,6 +202,8 @@ class ItemCopy {
   async inspect(entry: Entry, node: Pinned): Promise<Snapshot> {
     await this.control?.checkpoint();
     this.entries++;
+    if (this.moving && !node.stat.isDirectory() && node.stat.nlink !== 1n)
+      throw new FileError(`Cross-filesystem moves cannot preserve the hard links to ${node.location}. The source was kept.`);
     const snapshot: Snapshot = { source: node.stat };
     if (node.stat.isDirectory()) {
       if (sameInode(node.stat, this.destinationParent.stat))
@@ -240,16 +268,15 @@ class ItemCopy {
         await this.directory(dest, top, async (output) => {
           for (const [name, child] of snapshot.children!)
             await this.copy({ parent: node, name }, { parent: output, name }, child, false);
-          await fs.chmod(fdPath(output.handle), Number(node.stat.mode & 0o7777n));
           if (this.moving) {
-            await fs.utimes(fdPath(output.handle), node.stat.atime, node.stat.mtime);
+            await moveGuard("metadata", node, output.handle, source, dest);
             await syncDirectory(output);
-          }
+          } else await fs.chmod(fdPath(output.handle), Number(node.stat.mode & 0o7777n));
           snapshot.output = await output.handle.stat(big);
         });
       } else if (snapshot.link !== undefined) {
         await this.create(top, () => fs.symlink(snapshot.link!, at));
-        if (this.moving) await fs.lutimes(at, node.stat.atime, node.stat.mtime);
+        if (this.moving) await withEntry(dest, (output) => moveGuard("metadata", node, output.handle, source, dest));
         snapshot.output = await fs.lstat(at, big);
       } else {
         await withHandle(await fs.open(fdPath(node.handle), "r"), async (input) => {
@@ -258,7 +285,7 @@ class ItemCopy {
           const output = unnamed ?? await this.create(top, () => fs.open(at, "wx", 0o600));
           await withHandle(output, async (file) => {
             try {
-              await this.copyFile(input, file, node, dest, snapshot, Boolean(unnamed));
+              await this.copyFile(input, file, node, source, dest, snapshot, Boolean(unnamed));
             } catch (error) {
               if (error instanceof OperationCanceled) {
                 if (unnamed) {
@@ -296,7 +323,7 @@ class ItemCopy {
     });
   }
 
-  private async copyFile(input: fs.FileHandle, output: fs.FileHandle, node: Pinned, dest: Entry,
+  private async copyFile(input: fs.FileHandle, output: fs.FileHandle, node: Pinned, source: Entry, dest: Entry,
     snapshot: Snapshot, unnamed: boolean) {
     const at = anchored(dest);
     const hash = this.moving ? createHash("sha256") : undefined;
@@ -326,11 +353,10 @@ class ItemCopy {
     await this.control?.checkpoint();
     if ((await input.read(buffer, 0, 1)).bytesRead || before.size !== written) changed(node.location);
     if (!unnamed) checkVersion(before, await fs.lstat(at, big), location(dest));
-    await output.chmod(Number(node.stat.mode & 0o7777n));
     if (this.moving) {
-      await output.utimes(node.stat.atime, node.stat.mtime);
+      await moveGuard("metadata", node, output, source, dest);
       await output.sync();
-    }
+    } else await output.chmod(Number(node.stat.mode & 0o7777n));
     snapshot.hash = hash?.digest();
     snapshot.output = await output.stat(big);
   }
@@ -413,9 +439,7 @@ class ItemCopy {
     this.removing = originalPath;
     await this.control?.checkpoint();
     await withEntry(source, (input) => withEntry(dest, async (output) => {
-      const key = `${tree.source.dev}:${tree.source.ino}`;
-      const expected = this.unlinked.get(key) ?? tree.source;
-      checkVersion(expected, input.stat, originalPath);
+      checkVersion(tree.source, input.stat, originalPath);
       checkVersion(tree.output!, output.stat, output.location);
 
       await this.control?.checkpoint();
@@ -444,16 +468,16 @@ class ItemCopy {
             } else checkVersion(held.stat, current, originalPath);
           } while (this.control && this.control.state !== "active");
 
-          if (tree.children) await fs.rmdir(anchored(slot));
-          else await fs.unlink(anchored(slot));
+          if (held.stat.isFile()) await moveGuard("unlink", held, output.handle, slot, dest, output.stat.ctimeNs);
+          else {
+            await moveGuard("compare", held, output.handle, slot, dest);
+            await checkBinding(output);
+            checkVersion(tree.output!, await output.handle.stat(big), output.location);
+            if (tree.children) await fs.rmdir(anchored(slot));
+            else await fs.unlink(anchored(slot));
+          }
           removed = true;
           this.removed++;
-          if (!tree.children && expected.nlink > 1n) {
-            const after = await held.handle.stat(big);
-            if (after.nlink !== expected.nlink - 1n || after.size !== expected.size ||
-                after.mtimeNs !== expected.mtimeNs || after.mode !== expected.mode) changed(originalPath);
-            this.unlinked.set(key, after);
-          }
         });
       } catch (error) {
         if (!removed) {
@@ -520,6 +544,42 @@ class TransferBatch {
   }
 }
 
+async function moveSelected(files: FileSystem, batch: TransferBatch, source: Entry, dest: Entry, node: Pinned) {
+  return withHoldingFolder(files.dataDir, source, async (holding) => {
+    const slot = { parent: holding, name: randomUUID() };
+    try {
+      if (!await batch.move(source, slot, node)) return false;
+    } catch (error) {
+      const captured = await fs.lstat(anchored(slot)).then(() => true, (reason) => codeOf(reason) !== "ENOENT");
+      if (captured) throw new FileError(`${errorMessage(error)} Inspect ${location(slot)} for the claimed item.`);
+      throw error;
+    }
+    let failure: unknown;
+    try {
+      const moved = await withEntry(slot, async (captured) => {
+        checkClaim(node.stat, captured.stat, node.location);
+        await batch.control?.checkpoint();
+        if (captured.stat.isDirectory()) await checkMounts(captured.location);
+        return batch.move(slot, dest, captured);
+      });
+      if (moved) return true;
+    } catch (error) { failure = error; }
+
+    // Restore even a replacement captured in the claim race. Never replace
+    // anything that arrived at the original name while it was vacant.
+    try {
+      if (!await withEntry(slot, (captured) => batch.move(slot, source, captured)))
+        throw new FileError("The source mount changed.");
+      node.stat = await node.handle.stat(big);
+    } catch (error) {
+      const current = await otherName(node.handle, node.location);
+      throw new FileError(`Could not restore ${node.location}. Inspect ${current ?? location(slot)}. ${errorMessage(error)}`);
+    }
+    if (failure) throw failure;
+    return false;
+  });
+}
+
 async function transferItem(files: FileSystem, batch: TransferBatch, input: string, source: Entry,
   node: Pinned, to: Pinned): Promise<"moved" | "copied" | false> {
   const { mode, result, control, progress, publish } = batch;
@@ -528,7 +588,7 @@ async function transferItem(files: FileSystem, batch: TransferBatch, input: stri
   const inPlace = mode === "move" && sameInode(source.parent.stat, to.stat);
   const moving = mode === "move" && !inPlace;
   let tree: Snapshot | undefined;
-  let rename = moving;
+  let rename = moving && node.mount === to.mount;
   const copy = new ItemCopy(control, (bytes) => publish({ processedBytes: progress.processedBytes + bytes }),
     moving, to, (source, dest, node) => batch.move(source, dest, node));
   for (let index = 1; ; index++) {
@@ -556,7 +616,7 @@ async function transferItem(files: FileSystem, batch: TransferBatch, input: stri
           await control?.checkpoint();
           if (node.stat.isDirectory()) await checkMounts(node.location);
         } while (control && control.state !== "active");
-        if (await batch.move(source, dest, node)) return "moved";
+        if (await moveSelected(files, batch, source, dest, node)) return "moved";
         rename = false;
       }
       if (!tree) {
@@ -577,7 +637,7 @@ async function transferItem(files: FileSystem, batch: TransferBatch, input: stri
         await checkMounts(node.location);
         publish({ transferStep: "removing" });
         await control?.checkpoint();
-        await withHoldingFolder(source, (holding) => copy.remove(source, dest, tree!, holding, node.location));
+        await withHoldingFolder(files.dataDir, source, (holding) => copy.remove(source, dest, tree!, holding, node.location));
       }
       if (inPlace) (result.copiedInPlace ??= []).push(input);
       return moving ? "moved" : "copied";
@@ -625,7 +685,8 @@ async function transferItem(files: FileSystem, batch: TransferBatch, input: stri
 }
 
 export async function transferItems(files: FileSystem, paths: string[], parent: string, mode: "copy" | "move",
-  report?: ProgressListener, control?: OperationControl, interactive = false, filesOnly = false): Promise<OperationResult> {
+  report?: ProgressListener, control?: OperationControl, interactive = false, filesOnly = false,
+  identities?: ReadonlyMap<string, string>): Promise<OperationResult> {
   const batch = new TransferBatch(mode, paths.length, control, report, interactive);
   try {
     const directory = await files.resolve(parent);
@@ -643,6 +704,8 @@ export async function transferItems(files: FileSystem, paths: string[], parent: 
           const completed = await withFolder(path.dirname(source), (from) => {
             const entry = { parent: from, name: path.basename(source) };
             return withEntry(entry, (node) => {
+              if (identities && (!identities.get(input) || deletionIdentity(node.stat) !== identities.get(input)))
+                throw new FileError("The selected item changed. Select it again before transferring it.");
               if (filesOnly && !node.stat.isFile() && !node.stat.isSymbolicLink())
                 throw new FileError("This shelf path no longer refers to a file.");
               return transferItem(files, batch, input, entry, node, to);
@@ -690,10 +753,12 @@ async function writeNamedCopy(dest: Entry, data: Buffer) {
     throw error;
   }
   try {
-    await withHandle(handle, async (file) => {
+    return await withHandle(handle, async (file) => {
       await file.writeFile(data);
       await checkBinding(dest.parent);
-      checkVersion(await file.stat(big), await fs.lstat(at, big), target);
+      const stat = await file.stat(big);
+      checkVersion(stat, await fs.lstat(at, big), target);
+      return stat;
     });
   } catch (error) {
     // There is no conditional unlink by inode. The name may now belong to
@@ -703,7 +768,7 @@ async function writeNamedCopy(dest: Entry, data: Buffer) {
 }
 
 async function publishCopy(files: FileSystem, parent: Pinned, baseName: string, stemSuffix: string, authorize: () => void,
-  publish: (dest: Entry) => Promise<void>) {
+  publish: (dest: Entry) => Promise<BigIntStats>) {
   for (let index = 1; ; index++) {
     const name = numbered(baseName, false, index, stemSuffix);
     const dest = { parent, name };
@@ -712,8 +777,14 @@ async function publishCopy(files: FileSystem, parent: Pinned, baseName: string, 
     await checkBinding(parent);
     authorize();
     try {
-      await publish(dest);
-      return { name, path: target };
+      const produced = await publish(dest);
+      try {
+        await checkBinding(parent);
+        checkVersion(produced, await fs.lstat(anchored(dest), big), target);
+      } catch {
+        throw new FileError(`The published file changed. Inspect ${target}.`);
+      }
+      return { name, path: target, deletionIdentity: deletionIdentity(produced) };
     } catch (error) {
       if (!(error instanceof NameConflict)) throw error;
     }
@@ -736,7 +807,7 @@ async function publishStagedCopy(parent: Pinned, publish: (file: fs.FileHandle) 
 
 export function saveGeneratedCopy(files: FileSystem, parent: string, authorize: () => void,
   generate: () => Promise<{ name: string; data: Buffer; stemSuffix?: string; atomic?: boolean }>): Promise<{
-    name: string; path: string; warning?: string;
+    name: string; path: string; deletionIdentity?: string; warning?: string;
   }> {
   return files.exclusive(async () => {
     authorize();
@@ -757,7 +828,10 @@ export function saveGeneratedCopy(files: FileSystem, parent: string, authorize: 
         if (atomic) await file.sync();
         const renames = startRenames(file.fd);
         try {
-          return await publishCopy(files, dest, name, stemSuffix, authorize, renames.link);
+          return await publishCopy(files, dest, name, stemSuffix, authorize, async (entry) => {
+            await renames.link(entry);
+            return file.stat(big);
+          });
         } finally {
           renames.close();
         }

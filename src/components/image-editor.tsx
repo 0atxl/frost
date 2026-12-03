@@ -1,18 +1,22 @@
-import { useEffect, useRef, useState, type PointerEvent } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type PointerEvent } from "react";
 import { imageFormats } from "../../shared/conversion";
 import type { CopyEditorInfo, Crop, ImageEdit } from "../../shared/editing";
 import { FormatField } from "./conversion-controls";
 import { Button } from "./ui/button";
 
-export function ImageEditor({ info, save }: {
+export type ImageDraft = Pick<ImageEdit, "crop" | "rotation" | "format"> & { kind: "image"; widthInput: string };
+
+export function ImageEditor({ info, save, remember, initial }: {
+  initial?: ImageDraft;
+  remember: (draft: ImageDraft | null) => void;
   info: Extract<CopyEditorInfo, { kind: "image" }>;
   save: (edit: ImageEdit) => void;
 }) {
   const full = { left: 0, top: 0, width: info.width, height: info.height };
-  const [crop, setCrop] = useState<Crop>(full);
-  const [rotation, setRotation] = useState(0);
-  const [widthInput, setWidth] = useState("");
-  const [format, setFormat] = useState(info.format);
+  const [crop, setCrop] = useState<Crop>(initial?.crop ?? full);
+  const [rotation, setRotation] = useState(initial?.rotation ?? 0);
+  const [widthInput, setWidth] = useState(initial?.widthInput ?? "");
+  const [format, setFormat] = useState(initial?.format ?? info.format);
   const [ready, setReady] = useState(false);
   const image = useRef<HTMLImageElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -26,6 +30,11 @@ export function ImageEditor({ info, save }: {
     crop.left >= 0 && crop.top >= 0 && crop.width > 0 && crop.height > 0 &&
     crop.left + crop.width <= info.width && crop.top + crop.height <= info.height;
   const valid = validCrop && Number.isSafeInteger(width) && width > 0 && width * height <= 64_000_000 && Math.max(width, height) <= 65535;
+
+  const dirty = crop.left !== 0 || crop.top !== 0 || crop.width !== info.width || crop.height !== info.height ||
+    rotation !== 0 || widthInput !== "" || format !== info.format;
+  useLayoutEffect(() => remember(dirty ? { kind: "image", crop, rotation, widthInput, format } : null),
+    [remember, dirty, crop, rotation, widthInput, format]);
 
   function point(event: PointerEvent<HTMLDivElement>) {
     const rect = event.currentTarget.getBoundingClientRect();

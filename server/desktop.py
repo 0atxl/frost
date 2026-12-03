@@ -1,8 +1,14 @@
 """JSON bridge to the current Linux desktop. Never accepts a shell command."""
+from contextlib import contextmanager
+from datetime import datetime
+from urllib.parse import quote_from_bytes
 import json
 import os
 import re
 import sys
+import stat
+import uuid
+from linux_files import DIR, descriptor, mount_id, mount_record, move_exclusive, private_folder
 import gi
 
 gi.require_version("Gio", "2.0")
@@ -36,13 +42,17 @@ def trash_file(item_id):
         raise ValueError("Invalid trash item.")
     return file
 
-def check_trash_target(data):
-    source = os.fsencode(data["path"])
+def check_trash_mounts(path):
+    source = os.fsencode(path)
     with open("/proc/self/mountinfo", "rb") as mounts:
         for line in mounts:
             mount = re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match[1], 8)]), line.split()[4])
             if mount == source or mount.startswith(source + b"/"):
                 raise ValueError("The selection includes a mount point. Select items inside it separately.")
+
+
+def check_trash_target(data):
+    check_trash_mounts(data["path"])
     parent = os.path.dirname(data["path"])
     directory = os.lstat(parent)
     entry = os.lstat(data["path"])
@@ -50,6 +60,116 @@ def check_trash_target(data):
             or [str(directory.st_dev), str(directory.st_ino)] != data["parent"]
             or [str(entry.st_dev), str(entry.st_ino), str(entry.st_ctime_ns)] != data["entry"]):
         raise ValueError("The selected item changed. Refresh or rescan before trying again.")
+
+@contextmanager
+def trash_location(parent, source):
+    data_home = os.path.realpath(GLib.get_user_data_dir())
+    os.makedirs(data_home, mode=0o700, exist_ok=True)
+    with descriptor(data_home, DIR) as home:
+        if mount_id(home) == mount_id(parent):
+            trash_path = os.path.join(data_home, "Trash")
+            if os.path.commonpath([source, trash_path]) in (source, trash_path):
+                raise ValueError("This selection overlaps the desktop Trash directory.")
+            with private_folder(home, "Trash") as trash:
+                yield trash, source, trash_path
+            return
+    fields, _ = mount_record(parent)
+    top = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8)), fields[4])
+    uid = str(os.geteuid())
+    if os.path.commonpath([source, top]) != top or source == top:
+        raise ValueError("Frost could not identify the mount's Trash directory.")
+    with descriptor(top, DIR) as root:
+        if mount_id(root) != mount_id(parent):
+            raise ValueError("The selected mount changed.")
+        try:
+            shared = os.open(".Trash", DIR, dir_fd=root)
+        except (FileNotFoundError, NotADirectoryError, PermissionError):
+            shared = None
+        if shared is not None:
+            try:
+                if os.fstat(shared).st_mode & stat.S_ISVTX and mount_id(shared) == mount_id(root):
+                    if os.path.commonpath([source, os.path.join(top, ".Trash")]) == os.path.join(top, ".Trash"):
+                        raise ValueError("This selection is already in Trash.")
+                    with private_folder(shared, uid) as trash:
+                        yield trash, os.path.relpath(source, top), os.path.join(top, ".Trash", uid)
+                    return
+            finally:
+                os.close(shared)
+        private = ".Trash-" + uid
+        if os.path.commonpath([source, os.path.join(top, private)]) == os.path.join(top, private):
+            raise ValueError("This selection is already in Trash.")
+        with private_folder(root, private) as trash:
+            yield trash, os.path.relpath(source, top), os.path.join(top, private)
+
+
+def trash_selected(data):
+    source = data["path"]
+    parent_path, name = os.path.split(source)
+    check_trash_target(data)
+    capability = Gio.File.new_for_path(source).query_info("access::can-trash", NOFOLLOW, None)
+    if not capability.get_attribute_boolean("access::can-trash"):
+        raise ValueError("The desktop Trash is unavailable for this item.")
+    with descriptor(parent_path, DIR) as parent, descriptor(name, os.O_PATH | os.O_NOFOLLOW, parent) as entry:
+        selected = os.fstat(entry)
+        if [str(selected.st_dev), str(selected.st_ino), str(selected.st_ctime_ns)] != data["entry"]:
+            raise ValueError("The selected item changed.")
+        def check_parent():
+            current = os.fstat(parent)
+            if (os.readlink(f"/proc/self/fd/{parent}") != parent_path
+                    or [str(current.st_dev), str(current.st_ino)] != data["parent"]):
+                raise ValueError("The selected folder changed.")
+        check_parent()
+        with trash_location(parent, source) as (trash, original, trash_path), private_folder(trash, "info", nested=True) as info, \
+                private_folder(trash, "files", nested=True) as files, private_folder(trash, ".frost-stage") as stage:
+            def check_trash():
+                for folder, expected in ((trash, trash_path), (files, os.path.join(trash_path, "files")),
+                                         (info, os.path.join(trash_path, "info"))):
+                    if os.readlink(f"/proc/self/fd/{folder}") != expected:
+                        raise ValueError("The desktop Trash directory moved.")
+
+            # Reserve the freedesktop Trash metadata before committing its payload.
+            token = uuid.uuid4().hex
+            stored = os.fsencode(name)[:190].decode("utf-8", "ignore") + "-" + token
+            record = stored + ".trashinfo"
+            meta = os.open(record, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=info)
+            captured = committed = False
+            try:
+                with os.fdopen(meta, "w", encoding="ascii") as stream:
+                    stamp = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+                    stream.write(f"[Trash Info]\nPath={quote_from_bytes(os.fsencode(original))}\nDeletionDate={stamp}\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                check_parent()
+                check_trash()
+                check_trash_target(data)
+                move_exclusive(parent, name, stage, stored)
+                captured = True
+                if not os.path.samestat(selected, os.stat(stored, dir_fd=stage, follow_symlinks=False)):
+                    raise ValueError("The selected name was replaced before it could be moved to Trash.")
+                check_parent()
+                if stat.S_ISDIR(selected.st_mode):
+                    check_trash_mounts(os.path.join(os.readlink(f"/proc/self/fd/{stage}"), stored))
+                check_trash()
+                move_exclusive(stage, stored, files, stored)
+                committed = True
+                check_trash()
+                if not os.path.samestat(selected, os.stat(stored, dir_fd=files, follow_symlinks=False)):
+                    raise ValueError("The published Trash item changed.")
+            except BaseException as error:
+                if committed:
+                    recovery = os.readlink(f"/proc/self/fd/{entry}")
+                    raise ValueError(f"{error} The item left its source. Its last known location is {recovery}.") from error
+                if captured:
+                    try:
+                        check_parent()
+                        move_exclusive(stage, stored, parent, name)
+                    except (ValueError, OSError):
+                        recovery = os.path.join(os.readlink(f"/proc/self/fd/{stage}"), stored)
+                        raise ValueError(f"{error} Frost kept the captured item at {recovery}.") from error
+                os.unlink(record, dir_fd=info)
+                raise
+    return token
+
 
 def devices():
     monitor = Gio.VolumeMonitor.get()
@@ -94,15 +214,7 @@ def run(data):
     if command == "list-trash":
         return trash_items()
     if command == "trash":
-        before = {item["id"] for item in trash_items()}
-        check_trash_target(data)
-        file = Gio.File.new_for_path(data["path"])
-        file.trash(None)
-        try:
-            return next((item["id"] for item in trash_items() if item["id"] not in before and item["originalPath"] == data["path"]), None)
-        except Exception:
-            # The move succeeded; a delayed Trash listing must not report it as failed.
-            return None
+        return trash_selected(data)
     if command == "restore":
         file = trash_file(data["id"])
         file.move(Gio.File.new_for_path(data["destination"]), Gio.FileCopyFlags.NOFOLLOW_SYMLINKS, None, None, None)

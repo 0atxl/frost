@@ -10,7 +10,7 @@ import {
   type CollectionMatch, type CollectionMetadata, type SavedCollectionFilter,
 } from "../shared/collections.js";
 import type { SourceBatch, SourceMessage, SourceRequest, SourceReply } from "./collection-source.js";
-import { FileError, type FileSystem, errorMessage, isRemoteFileSystem, mapLimit, readMounts, within } from "./filesystem.js";
+import { FileError, type FileSystem, errorMessage, isRemoteFileSystem, readMounts, within } from "./filesystem.js";
 
 const SOURCE_WORKERS_PER_VIEW = 3;
 const MAX_SOURCE_WORKERS = 12;
@@ -161,11 +161,6 @@ export class Collections {
     return write;
   }
 
-  private async checkSource(source: string) {
-    const resolved = await this.files.regularFile(source);
-    await fs.access(resolved, fs.constants.R_OK);
-  }
-
   async list() {
     return (await this.read()).collections.map(summarize);
   }
@@ -244,11 +239,17 @@ export class Collections {
     signal: AbortSignal,
     send: (event: CollectionEvent) => Promise<void>,
   ) {
+    await this.inspectSources(detail.references.map((item) => item.path), signal,
+      (path, metadata) => send({ type: "metadata", path, metadata }));
+  }
+
+  private async inspectSources(sources: string[], signal: AbortSignal,
+    receive: (path: string, metadata: CollectionMetadata) => Promise<void>) {
     // Check local sources first and stop probing a remote mount after its first timeout.
     const mounts = await readMounts().catch(() => []);
     const local: { source: string; remoteMount?: string }[] = [];
     const remote: typeof local = [];
-    for (const { path: source } of detail.references) {
+    for (const source of sources) {
       const mount = mounts.find((item) => within(item.path, source));
       if (mount && isRemoteFileSystem(mount.fileSystem)) remote.push({ source, remoteMount: mount.path });
       else local.push({ source });
@@ -278,7 +279,7 @@ export class Collections {
               worker = undefined;
             }
           }
-          if (!signal.aborted) await send({ type: "metadata", path: source, metadata });
+          if (!signal.aborted) await receive(source, metadata);
         }
       } finally {
         worker?.stop();
@@ -340,7 +341,9 @@ export class Collections {
     }
     const report = (path: string, message: string) => send({ type: "folder-error", folder: { path, message } });
 
+    const skipped = new Map<string, number>();
     async function collect(folder: Folder, batch: SourceBatch) {
+      if (batch.skipped) skipped.set(folder.path, (skipped.get(folder.path) ?? 0) + batch.skipped);
       for (const path of batch.subfolders) enqueue({ path, root: folder.root, rootMount: batch.mount });
       const entries: CollectionMatch[] = [];
       for (const file of batch.files) {
@@ -408,6 +411,10 @@ export class Collections {
     if (reason) {
       for (const folder of queue.slice(next)) markLimited(folder, reason);
     }
+    for (const [folder, count] of skipped) {
+      signal.throwIfAborted();
+      await report(folder, `Could not inspect ${count} ${count === 1 ? "entry" : "entries"}. Results are incomplete.`);
+    }
     for (const [root, message] of limited) {
       signal.throwIfAborted();
       await report(root, message);
@@ -467,28 +474,28 @@ export class Collections {
     });
   }
 
-  async add(id: string, inputs: string[], authorize: () => void): Promise<CollectionAddResult> {
+  async add(id: string, inputs: string[], authorize: () => void, signal = new AbortController().signal): Promise<CollectionAddResult> {
     authorize();
     find((await this.read()).collections, id);
-    type Checked = { source: string } | { error: CollectionAddResult["errors"][number] };
-    const checked = await mapLimit(inputs, 8, async (input): Promise<Checked> => {
-      try {
-        authorize();
-        const source = this.files.expand(input);
-        await this.checkSource(source);
-        return { source };
-      } catch (error) {
-        return { error: { path: input, message: errorMessage(error) } };
-      }
+    const sources = new Map<string, string>();
+    const errors: CollectionAddResult["errors"] = [];
+    for (const input of inputs) {
+      try { sources.set(this.files.expand(input), input); }
+      catch (error) { errors.push({ path: input, message: errorMessage(error) }); }
+    }
+    const available = new Set<string>();
+    await this.inspectSources([...sources.keys()], signal, async (source, metadata) => {
+      authorize();
+      if (metadata.status === "available") available.add(source);
+      else errors.push({ path: sources.get(source)!, message: metadata.status === "unchecked"
+        ? "Frost could not check this source in time. Try again when it is available."
+        : "This file is missing or inaccessible." });
     });
+    signal.throwIfAborted();
     return this.change(authorize, ({ collections }) => {
       const collection = find(collections, id);
       const members = new Set(collection.paths);
-      const errors: CollectionAddResult["errors"] = [];
-      for (const item of checked) {
-        if ("error" in item) errors.push(item.error);
-        else members.add(item.source);
-      }
+      for (const source of sources.keys()) if (available.has(source)) members.add(source);
       const added = members.size - collection.paths.length;
       collection.paths = [...members];
       return { added, errors };

@@ -1,13 +1,23 @@
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useLayoutEffect, useState } from "react";
 import { Eye, RotateCw, Trash2 } from "lucide-react";
 import type { PageEdit } from "../../shared/editing";
 import { movePage, PageOrder } from "./conversion-controls";
 import { Button } from "./ui/button";
 const PdfPreview = lazy(() => import("./pdf-preview"));
 
-export function PdfPageEditor({ count, url, save }: { count: number; url: string; save: (pages: PageEdit[]) => void }) {
-  const [pages, setPages] = useState<PageEdit[]>(() => Array.from({ length: count }, (_, i) => ({ page: i + 1, rotation: 0 })));
-  const [view, setView] = useState(1);
+export type PdfDraft = { kind: "pdf"; pages: PageEdit[]; view: number };
+
+export function PdfPageEditor({ count, url, save, remember, initial }: {
+  initial?: PdfDraft;
+  remember: (draft: PdfDraft | null) => void;
+  count: number;
+  url: string;
+  save: (pages: PageEdit[]) => void;
+}) {
+  const [pages, setPages] = useState<PageEdit[]>(() => initial?.pages ?? Array.from({ length: count }, (_, i) => ({ page: i + 1, rotation: 0 })));
+  const [view, setView] = useState(initial?.view ?? 1);
+  const dirty = pages.length !== count || pages.some((item, i) => item.page !== i + 1 || item.rotation !== 0);
+  useLayoutEffect(() => remember(dirty ? { kind: "pdf", pages, view } : null), [remember, dirty, pages, view]);
   const current = pages.find((item) => item.page === view) ?? pages[0];
   return <>
     <p>The copy keeps the selected pages. Document bookmarks and interactive forms may be lost.</p>

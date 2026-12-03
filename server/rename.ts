@@ -1,9 +1,10 @@
 import { spawn } from "node:child_process";
 import type { BigIntStats } from "node:fs";
+import * as fs from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { FileError } from "./filesystem.js";
+import { FileError, mountId } from "./filesystem.js";
 
 interface RenameDirectory {
   location: string;
@@ -17,6 +18,27 @@ interface RenameEntry {
 }
 
 export class NameConflict extends Error {}
+
+export async function renameNoReplace(source: string, destination: string) {
+  async function parent(file: string): Promise<RenameDirectory> {
+    const location = path.dirname(file);
+    const handle = await fs.open(location, 0o10000000 | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+    try { return { location, stat: await handle.stat({ bigint: true }), mount: await mountId(handle.fd) }; }
+    finally { await handle.close(); }
+  }
+  const from = await parent(source);
+  const to = path.dirname(destination) === from.location ? from : await parent(destination);
+  const stat = await fs.lstat(source, { bigint: true });
+  const worker = startRenames();
+  try {
+    if (!await worker.move({ parent: from, name: path.basename(source) },
+      { parent: to, name: path.basename(destination) }, { location: source, stat }))
+      throw new FileError("The destination is on another filesystem.");
+  } catch (error) {
+    if (error instanceof NameConflict) throw new FileError("An item with that name already exists.", 409);
+    throw error;
+  } finally { worker.close(); }
+}
 
 // Node does not expose renameat2(RENAME_NOREPLACE) or linkat with flags.
 // The worker pins and revalidates parent directories before publishing.

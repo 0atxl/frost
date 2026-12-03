@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { lstat } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -6,7 +7,7 @@ import type { Writable } from "node:stream";
 import { extractionStem, type ArchiveListing } from "../shared/archives.js";
 import { OperationCanceled, type ProgressListener } from "../shared/progress.js";
 import type { OperationControl } from "./operation-control.js";
-import { errorMessage, FileError, FileSystem } from "./filesystem.js";
+import { deletionIdentity, errorMessage, FileError, FileSystem } from "./filesystem.js";
 
 const workerPath = fileURLToPath(new URL("./archives.py", import.meta.url));
 const systemPath = /^\/(?:dev|proc|sys)(?:\/|$)/;
@@ -119,7 +120,7 @@ export function runArchive(
           : "Archive";
     if (!stem) throw new FileError("Choose a ZIP, TAR.GZ, or TGZ file.");
 
-    const name = await new Promise<string>((resolve, reject) => {
+    const output = await new Promise<{ name: string; version: string }>((resolve, reject) => {
       const child = spawn(
         "/usr/bin/python3",
         ["-I", workerPath],
@@ -174,7 +175,7 @@ export function runArchive(
           const reply = JSON.parse(stdout);
           if (reply.canceled) reject(new OperationCanceled());
           else if (reply.error) reject(new FileError(reply.error, reply.status));
-          else resolve(reply.name);
+          else resolve(reply);
         } catch {
           reject(new FileError("The archive helper could not finish.", 500));
         }
@@ -185,8 +186,12 @@ export function runArchive(
           ? path.basename(files.dataDir)
           : undefined;
       const selection = shelf ? { operation: "shelf-zip", sources } : { operation, names };
-      child.stdin.end(JSON.stringify({ ...selection, parent, stem, reserved, progress: !!report, controlled: !!control }));
+      child.stdin.end(JSON.stringify({ ...selection, parent, dataDir: files.dataDir, stem, reserved, progress: !!report, controlled: !!control }));
     });
-    return { name, path: path.join(parent, name) };
+    const target = path.join(parent, output.name);
+    const stat = await lstat(target, { bigint: true }).catch(() => undefined);
+    if (!stat || `${stat.dev}:${stat.ino}:${stat.ctimeNs}` !== output.version)
+      throw new FileError(`The published output changed before Frost could confirm it. Inspect ${target}.`);
+    return { name: output.name, path: target, deletionIdentity: deletionIdentity(stat) };
   }, control);
 }

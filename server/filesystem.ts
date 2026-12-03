@@ -5,6 +5,7 @@ import os from "node:os";
 import { randomUUID } from "node:crypto";
 import mime from "mime-types";
 import { OperationCanceled, type ProgressListener } from "../shared/progress.js";
+import { renameNoReplace } from "./rename.js";
 import { transferItems } from "./transfer.js";
 import type { OperationControl } from "./operation-control.js";
 import type {
@@ -491,7 +492,7 @@ export class FileSystem {
       const source = await this.mutationPath(input);
       if (name === path.basename(source)) return this.entry(source);
       const target = await this.destination(path.dirname(source), name);
-      await fs.rename(source, target);
+      await renameNoReplace(source, target);
       return this.entry(target);
     });
   }
@@ -503,9 +504,10 @@ export class FileSystem {
     control?: OperationControl,
     interactive = false,
     filesOnly = false,
+    identities?: ReadonlyMap<string, string>,
   ): Promise<OperationResult> {
     return this.exclusive(
-      () => transferItems(this, paths, parent, mode, report, control, interactive, filesOnly),
+      () => transferItems(this, paths, parent, mode, report, control, interactive, filesOnly, identities),
       control,
     );
   }
@@ -578,8 +580,9 @@ export class FileSystem {
         path.dirname(info.originalPath),
         path.basename(info.originalPath),
       );
-      await fs.rename(path.join(bucket, "content"), dest);
-      await fs.rm(bucket, { recursive: true, force: true });
+      await renameNoReplace(path.join(bucket, "content"), dest);
+      await fs.unlink(path.join(bucket, "info.json")).catch(() => {});
+      await fs.rmdir(bucket).catch(() => {});
       return this.entry(dest);
     });
   }

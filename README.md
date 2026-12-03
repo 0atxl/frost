@@ -57,6 +57,7 @@ The development UI uses port 4317 and proxies the filesystem service on port 431
 - Select Word documents and choose **Convert → PDF** to save one PDF beside each `.docx`. Install LibreOffice Writer locally for this option. Frost uses a private headless session, so you can leave Writer open. Each document has a 90-second conversion limit and a 100 MiB PDF limit. The results list the saved PDFs and any documents that failed.
 - In Quick View, **Edit file** opens crop, rotation, and resize controls for still images. For PDFs, preview, rotate, reorder, or remove pages. Both editors save a numbered copy beside the source when the name is taken. PDF page copies can lose document-level features such as bookmarks and interactive forms.
 - Edit writable UTF-8 plain text and Markdown files up to 1 MiB in Quick View. Choose **Save changes** to write your draft. If another editor saves first, Frost shows its version beside your draft so you can merge the text or choose which version to keep.
+- Unsaved text, image and PDF-page edits stay in memory when Frost locks. Unlock the same tab to resume editing. Closing the tab discards the draft.
 - If Frost cannot safely replace the file, choose **Download draft** to save the text separately. An interrupted save can leave a hidden `.frost-edit-*` folder beside the file. After the exchange, its `version` entry holds the displaced file.
 - Open in default app and an Open with submenu populated from registered Linux file associations, plus Open folder in new browser tab. In file menus, hover over Open with or click it to expand the submenu. In Quick View, click Open with for an anchored dropdown; the preview stays open. File changes made in Frost notify other tabs on the same origin.
 - Light/dark/system appearance, a matching app lock, delayed loading indicator, and notifications with a countdown that pauses during interaction.
@@ -106,7 +107,7 @@ SVGs display directly. PDF thumbnails show page one. Video thumbnails show a sin
 
 ## Trash
 
-New removals use **Linux system Trash** through GIO. Its contents are shared with compatible desktop file managers. Restores do not overwrite existing files. Locations without Trash support report an error; Frost never substitutes permanent deletion automatically. Empty Trash deletes only the items shown at the time you confirm, including any earlier Frost Trash items in that view.
+Frost places new removals in the **Linux system Trash**, records the original path, and uses GIO to list and restore them. Its contents are shared with compatible desktop file managers. Restores do not overwrite existing files. Locations without Trash support report an error; Frost never substitutes permanent deletion automatically. Empty Trash deletes only the items shown at the time you confirm, including any earlier Frost Trash items in that view.
 
 Earlier private Trash contents remain under `FROST_DATA_DIR/trash`. They are included alongside system Trash, without being migrated or removed automatically. Keep that directory until those items have been restored or deliberately deleted.
 
@@ -137,7 +138,7 @@ Earlier private Trash contents remain under `FROST_DATA_DIR/trash`. They are inc
 - Find does not index the filesystem, extract text from PDF/Office documents, or search inside archives. The toolbar filter still searches only filenames in the open folder.
 - Browser media playback depends on installed browser codecs. Use Open in default app for unsupported movies. Password-protected PDFs need an external reader.
 - Text previews stop at 256 KB. Very large images keep their file icon. Folder sizes are not calculated recursively.
-- Moves across filesystems copy the item and verify file contents, link targets and directory entries before removing the source. A selection containing a mount point must be transferred in separate parts. System Trash support depends on the mount and the desktop.
+- Moves across filesystems check file contents, ownership, permissions, extended attributes, link targets and directory entries before removing the source. Frost declines a cross-filesystem move that would split hard links. If a file is open for writing or the filesystem cannot exclude writers, cleanup stops and Details reports what remains. A selection containing a mount point must be transferred in separate parts. System Trash support depends on the mount and the desktop.
 - Cross-filesystem moves create new inodes. Ownership, extended attributes, ACLs and hard-link relationships can differ at the destination. Folder copies and same-filesystem moves require the mount to support Linux no-replace rename.
 - No directory merging, overwrite workflow, filesystem repair, drive formatting, or phone management.
 

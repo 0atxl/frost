@@ -16,7 +16,7 @@ type FolderRequest = {
 };
 
 export type SourceRequest = { type: "metadata"; path: string } | FolderRequest | { type: "next" };
-export type SourceBatch = { files: FileEntry[]; subfolders: string[]; mount?: string };
+export type SourceBatch = { files: FileEntry[]; subfolders: string[]; mount?: string; skipped?: number };
 export type SourceReply =
   | { type: "metadata"; metadata: CollectionMetadata }
   | ({ type: "page"; done: boolean } & SourceBatch)
@@ -70,7 +70,7 @@ async function openFolder(rules: FolderRequest): Promise<FolderScan | undefined>
   }
 }
 
-type Candidate = { path: string; match?: FileEntry };
+type Candidate = { path: string; link: boolean; match?: FileEntry; skipped?: boolean };
 
 async function readPage({ directory, folder, rules, mounts }: FolderScan, candidates: Candidate[], subfolders: string[]) {
   let done = false;
@@ -88,12 +88,18 @@ async function readPage({ directory, folder, rules, mounts }: FolderScan, candid
       subfolders.push(location);
     } else if ((child.isFile() || child.isSymbolicLink()) &&
         (!rules.kind || classify(child.name, false).kind === rules.kind)) {
-      candidates.push({ path: location });
+      candidates.push({ path: location, link: child.isSymbolicLink() });
     }
   }
   await mapLimit(candidates, 16, async (candidate) => {
     const result = await metadata(candidate.path);
-    if (result.status !== "available") return;
+    if (result.status !== "available") {
+      // A link to a directory is intentionally outside the filter's file results.
+      const directoryLink = candidate.link && await files.resolve(candidate.path)
+        .then((file) => fs.stat(file)).then((stat) => stat.isDirectory()).catch(() => false);
+      candidate.skipped = !directoryLink;
+      return;
+    }
     if (rules.modifiedSince !== undefined) {
       const modified = Date.parse(result.file.modified);
       if (modified < rules.modifiedSince || modified > rules.now) return;
@@ -115,19 +121,21 @@ async function handle(request: SourceRequest): Promise<SourceReply> {
   const subfolders: string[] = [];
   function takeBatch(): SourceBatch {
     const files: FileEntry[] = [];
+    let skipped = 0;
     for (const candidate of candidates) {
+      if (candidate.skipped) { skipped++; candidate.skipped = false; }
       if (candidate.match) {
         files.push(candidate.match);
         candidate.match = undefined;
       }
     }
-    return { files, subfolders: subfolders.splice(0), mount };
+    return { files, subfolders: subfolders.splice(0), mount, skipped };
   }
   // A slow lookup in this page must not strand completed matches in a worker
   // that the parent is about to stop. Fast pages still use a single IPC reply.
   const flush = () => {
     const batch = takeBatch();
-    if (process.connected && (batch.files.length || batch.subfolders.length))
+    if (process.connected && (batch.files.length || batch.subfolders.length || batch.skipped))
       process.send?.({ type: "progress", ...batch } satisfies SourceMessage);
   };
   const timer = setInterval(flush, 100);

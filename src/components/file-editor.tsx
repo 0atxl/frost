@@ -1,29 +1,48 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
 import type { FileEntry } from "../../shared/types";
 import { editableText, type CopyEditorInfo, type ImageEdit, type PageEdit, type TextSnapshot } from "../../shared/editing";
 import { api, fileUrl } from "@/lib/api";
-import { ImageEditor } from "./image-editor";
-import { PdfPageEditor } from "./pdf-page-editor";
+import { ImageEditor, type ImageDraft } from "./image-editor";
+import { PdfPageEditor, type PdfDraft } from "./pdf-page-editor";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
 import { toast } from "./ui/notifications";
 
-export function FileEditor({ file, refresh, close }: { file: FileEntry; refresh: () => void; close: () => void }) {
-  const [info, setInfo] = useState<CopyEditorInfo | null>(null);
-  const [base, setBase] = useState<TextSnapshot | null>(null);
-  const [draft, setDraft] = useState("");
-  const [conflict, setConflict] = useState<TextSnapshot | null>(null);
+type CopyDraft = ImageDraft | PdfDraft;
+type EditorDraft = { file: FileEntry } & (
+  | { kind: "text"; base: TextSnapshot; draft: string; conflict: TextSnapshot | null }
+  | { kind: "copy"; info: CopyEditorInfo; edits: CopyDraft }
+);
+export type DraftMemory = RefObject<EditorDraft | null>;
+
+export function FileEditor({ file, refresh, close, draftMemory }: { file: FileEntry; draftMemory: DraftMemory; refresh: () => void; close: () => void }) {
+  const [recovered] = useState(() => draftMemory.current?.file.path === file.path ? draftMemory.current : null);
+  const recoveredText = recovered?.kind === "text" ? recovered : null;
+  const recoveredCopy = recovered?.kind === "copy" ? recovered : null;
+  const [info, setInfo] = useState<CopyEditorInfo | null>(recoveredCopy?.info ?? null);
+  const [base, setBase] = useState<TextSnapshot | null>(recoveredText?.base ?? null);
+  const [draft, setDraft] = useState(recoveredText?.draft ?? "");
+  const [conflict, setConflict] = useState<TextSnapshot | null>(recoveredText?.conflict ?? null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [discard, setDiscard] = useState(false);
   const session = useRef<AbortController | null>(null);
   const saving = useRef(false);
   const text = editableText(file);
-  const dirty = !!base && (base.text !== draft || conflict !== null);
+  const [copyDirty, setCopyDirty] = useState(false);
+  const rememberCopy = useCallback((edits: CopyDraft | null) => {
+    draftMemory.current = edits && info ? { file, kind: "copy", info, edits } : null;
+    setCopyDirty(!!edits);
+  }, [file, info, draftMemory]);
+  const dirty = copyDirty || (!!base && (base.text !== draft || conflict !== null));
+  useLayoutEffect(() => {
+    if (text) draftMemory.current = base && dirty ? { file, kind: "text", base, draft, conflict } : null;
+  }, [draftMemory, text, file, base, dirty, draft, conflict]);
   useEffect(() => {
     const controller = new AbortController();
     session.current = controller;
     const load = async () => {
+      if (recovered) return;
       if (text) {
         const snapshot = await api.textEditor(file.path, controller.signal);
         if (!controller.signal.aborted) { setBase(snapshot); setDraft(snapshot.text); }
@@ -34,7 +53,7 @@ export function FileEditor({ file, refresh, close }: { file: FileEntry; refresh:
     };
     void load().catch((reason) => { if (!controller.signal.aborted) setError(reason.message); });
     return () => { controller.abort(); session.current = null; };
-  }, [file.path, text]);
+  }, [file.path, text, recovered]);
   useEffect(() => {
     if (!dirty) return;
     const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
@@ -93,13 +112,14 @@ export function FileEditor({ file, refresh, close }: { file: FileEntry; refresh:
       <DialogDescription>{file.name}</DialogDescription>
       {!info && !base && !error && <p role="status">Opening file…</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
-      {discard ? <div>
+      {discard && <div>
         <p>Discard your unsaved edits?</p>
         <div className="dialog-actions"><Button variant="outline" onClick={() => setDiscard(false)}>Keep editing</Button>
           <Button variant="danger" onClick={close}>Discard edits</Button></div>
-      </div> : <fieldset disabled={busy} className="editor-content">
-        {info?.kind === "image" && <ImageEditor info={info} save={(edits) => void save(edits)} />}
-        {info?.kind === "pdf" && <PdfPageEditor count={info.pages} url={fileUrl(file)} save={(edits) => void save(edits)} />}
+      </div>}
+      <div hidden={discard}><fieldset disabled={busy || discard} className="editor-content">
+        {info?.kind === "image" && <ImageEditor remember={rememberCopy} initial={recoveredCopy?.edits.kind === "image" ? recoveredCopy.edits : undefined} info={info} save={(edits) => void save(edits)} />}
+        {info?.kind === "pdf" && <PdfPageEditor remember={rememberCopy} initial={recoveredCopy?.edits.kind === "pdf" ? recoveredCopy.edits : undefined} count={info.pages} url={fileUrl(file)} save={(edits) => void save(edits)} />}
         {base && <>
           <label className="dialog-field">Your text
             <textarea spellCheck={false} value={draft} onChange={(event) => setDraft(event.target.value)} />
@@ -119,7 +139,7 @@ export function FileEditor({ file, refresh, close }: { file: FileEntry; refresh:
           </div>
         </>}
         {busy && <p role="status">Saving…</p>}
-      </fieldset>}
+      </fieldset></div>
     </DialogContent>
   </Dialog>;
 }

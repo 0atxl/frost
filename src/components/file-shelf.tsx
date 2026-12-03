@@ -4,7 +4,7 @@ import { FileIcon } from "./file-icon";
 import { Button } from "./ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } from "./ui/dialog";
 
-export type ShelfEntry = Pick<FileEntry, "name" | "path" | "kind">;
+export type ShelfEntry = Pick<FileEntry, "name" | "path" | "kind" | "deletionIdentity">;
 
 export function FileShelf({ entries, open, setOpen, destination, busy, transferTooLarge, zipTooLarge, canAdd, add, remove, clear, runHere, save }: {
   entries: ReadonlyMap<string, ShelfEntry>;

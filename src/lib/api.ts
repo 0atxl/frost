@@ -80,16 +80,16 @@ function progressBody(data: Record<string, unknown>) {
   return JSON.stringify({ ...data, progress: true });
 }
 
-function transferData(paths: string[], destination: string, mode: "copy" | "move", conflicts: boolean, filesOnly: boolean) {
-  return { paths, destination, mode, conflicts, filesOnly: filesOnly || undefined };
+function transferData(paths: string[], destination: string, mode: "copy" | "move", conflicts: boolean, filesOnly: boolean, identities?: string[]) {
+  return { paths, destination, mode, conflicts, identities, filesOnly: filesOnly || undefined };
 }
 
-export function shelfRequestLimits(paths: string[], destination: string) {
+export function shelfRequestLimits(paths: string[], destination: string, identities?: string[]) {
   if (paths.length > MAX_OPERATION_PATHS) return { transferTooLarge: true, zipTooLarge: true };
   const exceedsLimit = (data: Record<string, unknown>) =>
     new TextEncoder().encode(progressBody(data)).length > MAX_JSON_BODY_BYTES;
   // Copy and move have the same encoded length.
-  const transferTooLarge = exceedsLimit(transferData(paths, destination, "copy", true, true));
+  const transferTooLarge = exceedsLimit(transferData(paths, destination, "move", true, true, identities));
   return { transferTooLarge, zipTooLarge: transferTooLarge && exceedsLimit({ paths, destination }) };
 }
 
@@ -325,7 +325,7 @@ export const api = {
   async saveScreenshot(parent: string, png: Blob) {
     if (png.size > MAX_SCREENSHOT_BYTES)
       throw new Error("Screenshots must be 32 MiB or smaller.");
-    return request<Pick<FileEntry, "name" | "path">>(
+    return request<Pick<FileEntry, "name" | "path" | "deletionIdentity">>(
       `/api/screenshot?${new URLSearchParams({ parent })}`,
       { method: "POST", headers: { "Content-Type": "image/png" }, body: png },
     );
@@ -333,12 +333,12 @@ export const api = {
   rename: (path: string, name: string) =>
     post<FileEntry>("/api/rename", { path, name }),
   compress: (paths: string[], onProgress?: OnProgress, destination?: string) =>
-    operation<Pick<FileEntry, "name" | "path">>("/api/compress", { paths, destination }, onProgress),
+    operation<Pick<FileEntry, "name" | "path" | "deletionIdentity">>("/api/compress", { paths, destination }, onProgress),
   extract: (path: string, onProgress?: OnProgress) =>
-    operation<Pick<FileEntry, "name" | "path">>("/api/extract", { path }, onProgress),
+    operation<Pick<FileEntry, "name" | "path" | "deletionIdentity">>("/api/extract", { path }, onProgress),
   transfer: (paths: string[], destination: string, mode: "copy" | "move", onProgress?: OnProgress,
-    signal?: AbortSignal, onCompleted?: (source: string, moved?: boolean) => void, filesOnly = false) =>
-    operation<OperationResult>("/api/transfer", transferData(paths, destination, mode, !!onProgress, filesOnly),
+    signal?: AbortSignal, onCompleted?: (source: string, moved?: boolean) => void, filesOnly = false, identities?: string[]) =>
+    operation<OperationResult>("/api/transfer", transferData(paths, destination, mode, !!onProgress, filesOnly, identities),
       onProgress, signal, onCompleted),
   async deleteSelection(targets: DeletionTarget[], permanent: boolean) {
     const route = permanent ? "/api/delete" : "/api/trash";

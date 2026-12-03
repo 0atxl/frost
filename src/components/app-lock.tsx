@@ -10,21 +10,31 @@ import { api } from "../lib/api";
 import { readStorage } from "../lib/utils";
 import { clearThumbnailCache } from "../lib/thumbnail-cache";
 import { toast } from "./ui/notifications";
+import type { DraftMemory } from "./file-editor";
 import { App } from "../App";
 import { MediaPlayerProvider } from "./miniplayer";
 
 export function AppLock() {
+  const draftMemory = useRef<DraftMemory["current"]>(null);
   const [status, setStatus] = useState<LockStatus | null>(null);
   const [key, setKey] = useState("");
   const [confirmation, setConfirmation] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [connectionError, setConnectionError] = useState("");
   const [busy, setBusy] = useState(false);
+  const requestNumber = useRef(0);
+  const appliedStatus = useRef(0);
   const channel = useRef<BroadcastChannel | null>(null);
   const dots = useRef<HTMLDivElement>(null);
   const cursorFrame = useRef(0);
   const cursor = useRef({ x: 0, y: 0 });
   const [recovery, setRecovery] = useState(false);
+  useEffect(() => {
+    if (status?.unlocked || !draftMemory.current) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = ""; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [status?.unlocked, draftMemory]);
   useEffect(() => () => cancelAnimationFrame(cursorFrame.current), []);
   useEffect(() => {
     if (status?.unlocked) {
@@ -47,8 +57,11 @@ export function AppLock() {
     return () => window.removeEventListener("keydown", shortcut, true);
   }, [status?.unlocked]);
   const sync = useCallback(async () => {
+    const request = ++requestNumber.current;
     try {
       const next = await api.lockStatus();
+      if (request < appliedStatus.current) return;
+      appliedStatus.current = request;
       setStatus((old) =>
         old &&
         old.unlocked === next.unlocked &&
@@ -64,7 +77,11 @@ export function AppLock() {
         document.title = "Frost";
       }
     } catch {
+      if (request < appliedStatus.current) return;
+      appliedStatus.current = request;
       clearThumbnailCache();
+      toast.dismiss();
+      document.title = "Frost";
       setConnectionError(
         "Cannot connect to Frost. Check that the local server is running.",
       );
@@ -75,6 +92,7 @@ export function AppLock() {
     void sync();
     const timer = window.setInterval(sync, 5000);
     const locked = () => {
+      appliedStatus.current = ++requestNumber.current;
       clearThumbnailCache();
       toast.dismiss();
       document.title = "Frost";
@@ -88,6 +106,7 @@ export function AppLock() {
     window.addEventListener("frost:locked", locked);
     window.addEventListener("focus", sync);
     return () => {
+      appliedStatus.current = ++requestNumber.current;
       clearInterval(timer);
       channel.current?.close();
       clearThumbnailCache();
@@ -146,17 +165,10 @@ export function AppLock() {
     }
     setBusy(true);
     try {
-      const next = await api.unlock(key, status.setupRequired);
+      await api.unlock(key, status.setupRequired);
       setKey("");
       setConfirmation(null);
-      setStatus((old) =>
-        old &&
-        old.unlocked === next.unlocked &&
-        old.setupRequired === next.setupRequired &&
-        old.idleMinutes === next.idleMinutes
-          ? old
-          : next,
-      );
+      await sync();
       channel.current?.postMessage("unlocked");
     } catch (error) {
       setError((error as Error).message);
@@ -168,6 +180,7 @@ export function AppLock() {
   async function lock() {
     try {
       await api.lock();
+      appliedStatus.current = ++requestNumber.current;
       clearThumbnailCache();
       toast.dismiss();
       document.title = "Frost";
@@ -181,11 +194,13 @@ export function AppLock() {
     return (
       <MediaPlayerProvider>
         <App
+          draftMemory={draftMemory}
           onLock={lock}
           idleMinutes={status.idleMinutes}
           onIdleChange={async (minutes) => {
             try {
-              setStatus(await api.lockSettings(minutes));
+              await api.lockSettings(minutes);
+              await sync();
               channel.current?.postMessage("settings");
             } catch (error) {
               toast.error((error as Error).message);

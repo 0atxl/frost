@@ -632,9 +632,15 @@ export async function createApp(options: AppOptions) {
               case "create":
                 json(res, await collections.create(string(data.name), authorize), 201);
                 return;
-              case "add":
-                json(res, await collections.add(string(data.id), paths(data.paths), authorize));
+              case "add": {
+                const controller = new AbortController();
+                const stop = () => controller.abort();
+                res.once("close", stop);
+                lock.streams.set(stop, cookie);
+                try { json(res, await collections.add(string(data.id), paths(data.paths), active, controller.signal)); }
+                finally { res.off("close", stop); lock.streams.delete(stop); }
                 return;
+              }
               case "remove":
                 json(res, await collections.remove(string(data.id), string(data.path), authorize));
                 return;
@@ -761,9 +767,19 @@ export async function createApp(options: AppOptions) {
             if (data.mode !== "copy" && data.mode !== "move")
               throw new FileError("Choose copy or move.");
             const inputs = paths(data.paths), destination = string(data.destination), mode = data.mode;
+            if (mode === "move" && data.identities === undefined)
+              throw new FileError("Refresh Frost and select the items again before moving them.", 409);
+            let identities: Map<string, string> | undefined;
+            if (data.identities !== undefined) {
+              if (!Array.isArray(data.identities) || data.identities.length !== inputs.length ||
+                  (data.paths as string[]).length !== inputs.length || data.identities.some((id) => typeof id !== "string"))
+                throw new FileError("Invalid transfer selection.");
+              const ids: string[] = data.identities;
+              identities = new Map(inputs.map((source, index) => [source, ids[index]]));
+            }
             const interactive = data.progress === true && data.conflicts === true;
             const transfer = (report?: ProgressListener, control?: OperationControl) =>
-              files.transfer(inputs, destination, mode, report, control, interactive, data.filesOnly === true);
+              files.transfer(inputs, destination, mode, report, control, interactive, data.filesOnly === true, identities);
             if (data.progress === true) {
               await operationJobs.stream(res, lock, cookie, transfer, interactive);
             } else {

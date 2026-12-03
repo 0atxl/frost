@@ -1,6 +1,5 @@
 """Frost's Linux archive worker. All writes use exclusive creation in the selected folder."""
 
-import ctypes
 import errno
 import gzip
 import itertools
@@ -14,17 +13,21 @@ import struct
 import sys
 import tarfile
 import tempfile
+import uuid
 import time
 import zipfile
 import zlib
 from contextlib import contextmanager
 
 
+# The helper runs in isolated mode. Import only from its installed directory.
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from linux_files import descriptor, DIR, mount_id, move_exclusive, private_folder
+
 MAX_ENTRIES = 10_000
 MAX_BYTES = 8 * 1024**3
 MAX_METADATA = 16 * 1024**2
 CHUNK = 256 * 1024
-DIR = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW
 DOS_SPECIAL = 0x08 | 0x40 | 0x400  # Volume label, device, or reparse point.
 UNSAFE_TYPE = "Archives may contain only regular files and folders. Links and special files are not supported."
 PREVIEW_ROWS = 500
@@ -97,15 +100,6 @@ progress = Progress(False)
 
 
 @contextmanager
-def descriptor(name, flags, parent=None):
-    fd = os.open(name, flags, dir_fd=parent)
-    try:
-        yield fd
-    finally:
-        os.close(fd)
-
-
-@contextmanager
 def directory_descriptor(path):
     # Keep each lookup anchored so a replaced ancestor cannot redirect a read or write.
     fd = os.open("/", DIR)
@@ -141,7 +135,8 @@ def member_path(name, directory):
 class NewItems:
     """Track exclusive creates, including implicit directories, for rollback."""
 
-    def __init__(self):
+    def __init__(self, stage):
+        self.stage = stage
         self.created = {}
 
     def mkdir(self, parts, parent):
@@ -171,7 +166,7 @@ class NewItems:
 
     @contextmanager
     def directory(self, parts, create=False):
-        fd = os.open(".", DIR)
+        fd = os.dup(self.stage)
         try:
             for index, name in enumerate(parts):
                 key = parts[:index + 1]
@@ -203,6 +198,7 @@ class NewItems:
                         complete = False
                         continue
                     if not os.path.samestat(original, current):
+                        complete = False
                         continue
                     if stat.S_ISDIR(original.st_mode):
                         os.rmdir(parts[-1], dir_fd=parent)
@@ -248,27 +244,52 @@ def regular_input(fd, *, preview=False):
     return open(f"/proc/self/fd/{fd}", "rb")
 
 
-def compression_size(names):
-    """Inspect through the same no-follow descriptors used by compression."""
-    entries = 0
+def version(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
-    def measure(name, parent=None):
-        nonlocal entries
+
+def walk_inputs(job, directory, archive=None, expected=None):
+    """Use the same bounded, mount-aware traversal for sizing and writing."""
+    manifest = {}
+    size = 0
+    mount = mount_id(directory)
+
+    def visit(parent, name, member):
+        nonlocal size
         progress.checkpoint()
-        entries += 1
-        if entries > MAX_ENTRIES:
+        if len(manifest) >= MAX_ENTRIES:
             raise ValueError("Compression exceeds the 10,000-entry limit.")
         with descriptor(name, os.O_PATH | os.O_NOFOLLOW, parent) as fd:
+            if mount_id(fd) != mount:
+                raise ValueError(f"Compression stopped at a mount boundary: {member}")
             info = os.fstat(fd)
-            if stat.S_ISDIR(info.st_mode):
-                with descriptor(".", os.O_RDONLY | os.O_DIRECTORY, fd) as children:
-                    with os.scandir(children) as items:
-                        return sum(measure(item.name, children) for item in items)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink > 1:
-                raise ValueError(UNSAFE_TYPE)
-            return info.st_size
+            stamp = version(info)
+            if expected is not None and expected.get(member) != stamp:
+                raise ValueError(f"The selection changed before compression finished: {member}")
+            manifest[member] = stamp
+            is_dir = stat.S_ISDIR(info.st_mode)
+            member_path(member, is_dir)
+            if is_dir:
+                if archive is not None:
+                    item = zipfile.ZipInfo.from_file(f"/proc/self/fd/{fd}", member, strict_timestamps=False)
+                    archive.writestr(item, b"")
+                with descriptor(".", os.O_RDONLY | os.O_DIRECTORY, fd) as children, os.scandir(children) as items:
+                    for child in items:
+                        visit(children, child.name, member + "/" + child.name)
+            else:
+                with regular_input(fd) as source:
+                    size += info.st_size
+                    if archive is not None:
+                        write_zip_file(archive, source, member)
+            if version(os.stat(name, dir_fd=parent, follow_symlinks=False)) != stamp:
+                raise ValueError(f"The selection changed during compression: {member}")
 
-    return sum(measure(name) for name in names)
+    for name in job["names"]:
+        visit(directory, name, name)
+    if expected is not None and manifest != expected:
+        raise ValueError("An item disappeared from the selection during compression.")
+    return manifest, size
 
 
 def numbered_name(stem, index, extension=""):
@@ -305,7 +326,11 @@ def shelf_input(path, member):
                 raise ValueError("This shelf entry is now a folder.")
             member_path(member, False)
             with regular_input(fd) as source:
+                before = version(os.fstat(fd))
                 yield source
+                if (version(os.stat(name, dir_fd=folder, follow_symlinks=False)) != before
+                        or os.readlink(f"/proc/self/fd/{folder}") != parent):
+                    raise ValueError("The shelf file moved or changed.")
     except FileNotFoundError as error:
         raise ValueError(f"{path}: This shelf file no longer exists.") from error
     except NotADirectoryError as error:
@@ -324,55 +349,48 @@ def write_zip_file(archive, source, member):
 
 
 @contextmanager
+def archive_holding(directory, job):
+    # Prefer Frost's state directory when it is on the output mount.
+    with directory_descriptor(job["dataDir"]) as state:
+        if mount_id(state) == mount_id(directory) and os.fstat(state).st_dev == os.fstat(directory).st_dev:
+            with private_folder(state, "archive-stage") as stage:
+                yield stage
+            return
+    name = f".frost-zip-{os.geteuid()}"
+    while name == job.get("reserved") or name in job.get("names", ()) or os.path.join(job["parent"], name) in job.get("sources", ()):
+        name += "-2"
+    with private_folder(directory, name) as stage:
+        yield stage
+
+
+@contextmanager
 def named_shelf_stage(directory, job):
-    # On mounts without O_TMPFILE, rename from an owner-controlled directory.
-    # Keep this directory for later jobs. Its public name is never disposable.
-    holding = f".frost-zip-{os.geteuid()}"
-    while holding == job.get("reserved") or os.path.join(job["parent"], holding) in job["sources"]:
-        holding += "-2"
-    try:
-        os.mkdir(holding, 0o700, dir_fd=directory)
-    except FileExistsError:
-        pass
-    with descriptor(holding, DIR, directory) as stage:
-        info = os.fstat(stage)
-        if info.st_dev != os.fstat(directory).st_dev:
-            raise ValueError("The ZIP staging folder is on another filesystem.")
-        if info.st_uid != os.geteuid() or info.st_mode & 0o022:
-            raise ValueError("Frost needs a staging folder that only its owner can write to.")
-        rename = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
-        if rename is None:
-            raise ValueError("This system cannot publish a staged ZIP without replacing an existing entry.")
-        rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
-        rename.restype = ctypes.c_int
+    with archive_holding(directory, job) as stage:
         fd, temporary = tempfile.mkstemp(prefix="archive-", dir=f"/proc/self/fd/{stage}")
         slot = os.path.basename(temporary)
+        published = False
 
         def publish(name):
-            held = os.fstat(fd)
-            if held.st_nlink != 1 or not os.path.samestat(held, os.stat(slot, dir_fd=stage, follow_symlinks=False)):
+            nonlocal published
+            if not os.path.samestat(os.fstat(fd), os.stat(slot, dir_fd=stage, follow_symlinks=False)):
                 raise ValueError("The staged ZIP changed before publication.")
-            # Linux RENAME_NOREPLACE commits the complete file in one step.
-            if rename(stage, os.fsencode(slot), directory, os.fsencode(name), 1):
-                code = ctypes.get_errno()
-                raise OSError(code, os.strerror(code))
+            move_exclusive(stage, slot, directory, name)
+            published = True
 
         try:
             yield fd, publish
         except BaseException as error:
-            # Linux has no unlink-by-inode for a named file. Report both the
-            # slot and the pinned file's current path if someone moved it.
-            recovery = os.path.join(job["parent"], holding, slot)
-            paths = []
-            try:
-                recovery = os.path.join(os.readlink(f"/proc/self/fd/{stage}"), slot)
-                current = os.readlink(f"/proc/self/fd/{fd}")
-                if current != recovery and os.fstat(fd).st_nlink:
-                    paths.append(current)
-            except OSError:
-                pass
-            paths.append(recovery)
-            raise ValueError(f"{error} Inspect for recovery: {', '.join(paths)}") from error
+            if not published:
+                try:
+                    info = os.fstat(fd)
+                    if ((info.st_dev, info.st_ino) in progress.preserve
+                            or not os.path.samestat(info, os.stat(slot, dir_fd=stage, follow_symlinks=False))):
+                        raise ValueError("The staged ZIP changed.")
+                    os.unlink(slot, dir_fd=stage)
+                except (ValueError, OSError):
+                    recovery = os.path.join(os.readlink(f"/proc/self/fd/{stage}"), slot)
+                    raise ValueError(f"{error} Inspect {recovery} for recovery.") from error
+            raise
         finally:
             os.close(fd)
 
@@ -397,78 +415,75 @@ def shelf_stage(directory, job):
         os.close(fd)
 
 
-def create_shelf_zip(job):
-    members = shelf_members(job["sources"])
-    if len(members) > MAX_ENTRIES:
-        raise ValueError("Compression exceeds the 10,000-entry limit.")
-    progress.total = 0
-    for path, member in members.items():
-        with shelf_input(path, member) as source:
-            progress.total += os.fstat(source.fileno()).st_size
+def publish_output(job, directory, fd, publish, extension):
+    ready = os.fstat(fd)
+    outputs_to_skip = set(job.get("sources", ()))
+    for index in itertools.count(1):
+        progress.checkpoint()
+        if os.readlink(f"/proc/self/fd/{directory}") != job["parent"]:
+            raise ValueError("The destination folder moved before publication.")
+        if version(os.fstat(fd)) != version(ready):
+            raise ValueError("The completed output changed before publication.")
+        name = numbered_name(job["stem"], index, extension)
+        destination = os.path.join(job["parent"], name)
+        if name == job.get("reserved") or destination in outputs_to_skip:
+            continue
+        try:
+            publish(name)
+        except OSError as error:
+            if error.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                continue
+            raise
+        # A public name is never a rollback target, even if this check fails.
+        current = os.readlink(f"/proc/self/fd/{fd}")
+        try:
+            actual = os.path.join(os.readlink(f"/proc/self/fd/{directory}"), name)
+            visible = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if actual != destination or not os.path.samestat(ready, visible):
+                raise ValueError("The destination changed during publication.")
+        except (ValueError, OSError) as error:
+            raise ValueError(f"Could not confirm the published output at {destination}. Last descriptor path: {current}.") from error
+        progress.destination = destination
+        progress.emit(force=True)
+        return {"name": name, "version": f"{visible.st_dev}:{visible.st_ino}:{visible.st_ctime_ns}"}
+
+
+def create_zip(job, directory):
+    shelf = job["operation"] == "shelf-zip"
+    if shelf:
+        members = shelf_members(job["sources"])
+        if len(members) > MAX_ENTRIES:
+            raise ValueError("Compression exceeds the 10,000-entry limit.")
+        progress.total = 0
+        expected = {}
+        for path, member in members.items():
+            with shelf_input(path, member) as source:
+                info = os.fstat(source.fileno())
+                expected[path] = version(info)
+                progress.total += info.st_size
+    else:
+        expected, progress.total = walk_inputs(job, directory)
 
     progress.checkpoint()
-    with descriptor(".", DIR) as directory, shelf_stage(directory, job) as (fd, publish):
+    with shelf_stage(directory, job) as (fd, publish):
         progress.phase = "running"
         progress.emit(force=True)
         with os.fdopen(fd, "wb", closefd=False) as stream:
             progress.writers.add(stream)
             try:
                 with zipfile.ZipFile(stream, "w") as archive:
-                    for path, member in members.items():
-                        with shelf_input(path, member) as source:
-                            write_zip_file(archive, source, member)
+                    if shelf:
+                        for path, member in members.items():
+                            with shelf_input(path, member) as source:
+                                if version(os.fstat(source.fileno())) != expected[path]:
+                                    raise ValueError(f"The shelf file changed: {path}")
+                                write_zip_file(archive, source, member)
+                    else:
+                        walk_inputs(job, directory, archive, expected)
             finally:
                 progress.writers.discard(stream)
         os.fsync(fd)
-        ready = os.fstat(fd)
-        for index in itertools.count(1):
-            progress.checkpoint()
-            if os.getcwd() != job["parent"]:
-                raise ValueError("The destination folder moved before the ZIP could be published.")
-            if os.fstat(fd).st_ctime_ns != ready.st_ctime_ns:
-                raise ValueError("The completed ZIP changed before publication.")
-            name = numbered_name(job["stem"], index, ".zip")
-            destination = os.path.join(job["parent"], name)
-            if name == job.get("reserved") or destination in members:
-                continue
-            try:
-                publish(name)
-            except OSError as error:
-                if error.errno in (errno.EEXIST, errno.ENOTEMPTY):
-                    continue
-                raise ValueError(f"Could not publish the ZIP at {destination}. {error.strerror}.") from error
-            # Publication is the commit point. Never roll this name back.
-            actual = destination
-            try:
-                actual = os.path.join(os.readlink(f"/proc/self/fd/{directory}"), name)
-                published = os.stat(name, dir_fd=directory, follow_symlinks=False)
-            except OSError as error:
-                raise ValueError(f"Could not confirm the published ZIP. Inspect {actual}.") from error
-            if actual != destination or not os.path.samestat(ready, published):
-                raise ValueError(f"The destination changed during publication. Inspect {actual}.")
-            progress.destination = actual
-            progress.emit(force=True)
-            return name
-
-
-def compress(archive, parent, name, prefix=""):
-    progress.checkpoint()
-    path = prefix + name
-    if len(archive.filelist) >= MAX_ENTRIES:
-        raise ValueError("Compression exceeds the 10,000-entry limit.")
-    with descriptor(name, os.O_PATH | os.O_NOFOLLOW, parent) as fd:
-        directory = stat.S_ISDIR(os.fstat(fd).st_mode)
-        member_path(path, directory)
-        if directory:
-            entry = zipfile.ZipInfo.from_file(f"/proc/self/fd/{fd}", path, strict_timestamps=False)
-            archive.writestr(entry, b"")
-            with descriptor(".", os.O_RDONLY | os.O_DIRECTORY, fd) as children:
-                with os.scandir(children) as entries:
-                    for child in entries:
-                        compress(archive, children, child.name, path + "/")
-        else:
-            with regular_input(fd) as source:
-                write_zip_file(archive, source, path)
+        return publish_output(job, directory, fd, publish, ".zip")
 
 
 class Extraction:
@@ -773,49 +788,37 @@ def run(job):
     progress = Progress(job.get("progress", False), job.get("controlled", False))
     progress.emit(force=True)
     enter_parent(job["parent"])
-    if job["operation"] == "shelf-zip":
-        return create_shelf_zip(job)
-    output = NewItems()
-    extracting = job["operation"] == "extract"
-    extension = "" if extracting else ".zip"
-    try:
-        if not extracting and progress.enabled:
-            progress.total = compression_size(job["names"])
-        for index in itertools.count(1):
-            progress.checkpoint()
-            name = numbered_name(job["stem"], index, extension)
-            if name == job.get("reserved"):
-                continue
+    with descriptor(".", DIR) as directory:
+        if job["operation"] != "extract":
+            return create_zip(job, directory)
+        with archive_holding(directory, job) as stage:
+            output = NewItems(stage)
+            slot = str(uuid.uuid4())
+            output.mkdir((slot,), stage)
+            published = False
             try:
-                if extracting:
-                    output.mkdir((name,), None)
-                else:
-                    target = output.file((name,), None)
-                break
-            except FileExistsError:
-                continue
+                archive_name = job["names"][0]
+                progress.phase = "running"
+                progress.emit(force=True)
+                with descriptor(archive_name, os.O_PATH | os.O_NOFOLLOW, directory) as fd, regular_input(fd) as source:
+                    before = version(os.fstat(fd))
+                    extract = extract_zip if archive_name.lower().endswith(".zip") else extract_tar
+                    extract(source, Extraction(output, slot))
+                    if before != version(os.stat(archive_name, dir_fd=directory, follow_symlinks=False)):
+                        raise ValueError("The archive changed during extraction.")
 
-        progress.destination = os.path.join(job["parent"], name)
-        progress.phase = "running"
-        progress.emit(force=True)
+                def publish(name):
+                    nonlocal published
+                    move_exclusive(stage, slot, directory, name)
+                    published = True
 
-        if extracting:
-            archive_name = job["names"][0]
-            with descriptor(archive_name, os.O_PATH | os.O_NOFOLLOW) as fd, regular_input(fd) as source:
-                extract = extract_zip if archive_name.lower().endswith(".zip") else extract_tar
-                extract(source, Extraction(output, name))
-        else:
-            with target as destination, zipfile.ZipFile(destination, "w") as archive:
-                for source_name in job["names"]:
-                    compress(archive, None, source_name)
-        progress.checkpoint()
-        progress.emit(force=True)
-        return name
-    except BaseException as error:
-        if not output.rollback():
-            raise ValueError(f"{error} Some partial output could not be removed.") from error
-        progress.emit(force=True)
-        raise
+                with output.directory((slot,)) as root:
+                    return publish_output(job, directory, root, publish, "")
+            except BaseException as error:
+                if not published and not output.rollback():
+                    recovery = os.path.join(os.readlink(f"/proc/self/fd/{stage}"), slot)
+                    raise ValueError(f"{error} Inspect the partial extraction at {recovery}.") from error
+                raise
 
 
 if __name__ == "__main__":
@@ -825,7 +828,7 @@ if __name__ == "__main__":
         limit = min(value for value in (soft, hard, 256 * 1024**2) if value != resource.RLIM_INFINITY)
         resource.setrlimit(resource.RLIMIT_AS, (limit, hard))
         job = json.load(sys.stdin)
-        result = run_preview(job) if job["operation"] == "preview" else {"name": run(job)}
+        result = run_preview(job) if job["operation"] == "preview" else run(job)
     except Canceled:
         result = {"canceled": True}
     except MemoryError:
