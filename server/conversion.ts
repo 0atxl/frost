@@ -58,7 +58,7 @@ export async function openImage(data: Buffer) {
   return { image: image.autoOrient(), metadata };
 }
 
-export function imageEncoder(image: sharp.Sharp, format: ImageFormat, clean = false) {
+export function imageEncoder(image: ReturnType<typeof sharp>, format: ImageFormat, clean = false) {
   if (format === "jpeg") return image.flatten({ background: "white" }).jpeg({ quality: 92, chromaSubsampling: "4:4:4" });
   if (format === "webp") return image.webp(clean ? { lossless: true } : { quality: 90 });
   return image.png();
