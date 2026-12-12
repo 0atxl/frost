@@ -50,6 +50,7 @@ interface Props {
   location: MapLocation;
   hidden: boolean;
   analyze: (path: string) => void;
+  openFolder: (path: string) => void;
   close: () => void;
   preview: (file: FileEntry) => void;
   reveal: (item: BranchItem) => void;
@@ -64,6 +65,12 @@ function inside(parent: string, child: string) {
 }
 function pointKey(point: MapPoint) {
   return point.item.path + (point.more ? "/" : "");
+}
+function atLimit(branch?: MapBranch) {
+  return (
+    !!branch &&
+    (branch.limit >= maxBranchItems || branch.result?.inspectionLimit)
+  );
 }
 function description(item: BranchItem, branch?: MapBranch) {
   if (item.isSymlink) return "Symbolic link";
@@ -81,6 +88,7 @@ export function FolderMap({
   location,
   hidden,
   analyze,
+  openFolder,
   close,
   preview,
   reveal,
@@ -150,7 +158,27 @@ export function FolderMap({
       try {
         const result = await api.branch(root, path, hidden, limit, pin, signal);
         if (controller.signal.aborted) return;
-        setBranches((old) => new Map(old).set(path, { result, limit }));
+        setBranches((old) => {
+          const next = new Map(old);
+          // A larger page re-reads the prefix. Keep open subtrees only when
+          // their parent entries are still the same folders.
+          const previous = old.get(path)?.result;
+          if (previous) {
+            const identities = new Map(
+              result.items.map((n) => [n.path, n.deletionIdentity]),
+            );
+            for (const child of previous.items) {
+              if (
+                !next.has(child.path) ||
+                identities.get(child.path) === child.deletionIdentity
+              )
+                continue;
+              for (const key of next.keys())
+                if (inside(child.path, key)) next.delete(key);
+            }
+          }
+          return next.set(path, { result, limit });
+        });
         return result;
       } catch (error) {
         if (controller.signal.aborted) return;
@@ -178,8 +206,20 @@ export function FolderMap({
         : [];
     async function initial() {
       let path = root;
+      const pageSize = Math.max(
+        1,
+        Math.min(branchPageSize, Math.floor(600 / Math.max(names.length, 1))),
+      );
       for (let i = 0; ; i++) {
-        const result = await load(path, branchPageSize, names[i] ?? "");
+        if (i >= 64) {
+          setWarning(
+            "This path is very deep. Choose Open in files to continue.",
+          );
+          anchor.current = { path, focus: true };
+          select(path);
+          return;
+        }
+        const result = await load(path, pageSize, names[i] ?? "");
         if (!live || !result) return;
         if (!names[i]) {
           anchor.current = { path, focus: true };
@@ -263,15 +303,15 @@ export function FolderMap({
     select(node.path);
     setWarning("");
     if (node.kind !== "folder" || node.excluded) return;
-    if (point.more && state && state.limit >= maxBranchItems) {
-      reveal(node);
+    if (point.more && atLimit(state)) {
+      openFolder(node.path);
       return;
     }
     if (node.path === root && !point.more && state && !state.error) {
       center(root);
       return;
     }
-    if (box)
+    if (box && !point.more)
       anchor.current = {
         path: node.path,
         offset:
@@ -292,9 +332,17 @@ export function FolderMap({
       point.more && state
         ? Math.min(maxBranchItems, state.limit + branchPageSize)
         : branchPageSize;
-    if (point.more) collapse(node.path);
+    if (point.more && state?.loading) return;
     void load(node.path, limit).then((result) => {
       if (!result || !box) return;
+      if (point.more) {
+        const known = new Set(state?.result?.items.map((n) => n.path));
+        const path =
+          result.items.find((n) => !known.has(n.path))?.path ?? node.path;
+        anchor.current = { path, focus: true };
+        select(path);
+        return;
+      }
       anchor.current = {
         path: node.path,
         offset:
@@ -344,9 +392,12 @@ export function FolderMap({
           size="sm"
           onClick={() => {
             stop(root);
-            setBranches(
-              (old) => new Map([...old].filter(([key]) => key === root)),
-            );
+            setBranches((old) => {
+              const first = old.get(root);
+              return first?.result
+                ? new Map([[root, { ...first, loading: false }]])
+                : new Map();
+            });
             select(root);
             anchor.current = { path: root };
             if (!branches.get(root)?.result) refresh((v) => v + 1);
@@ -482,7 +533,7 @@ export function FolderMap({
                 state = branches.get(n.path);
               const dir = n.kind === "folder" && !n.excluded;
               const label = point.more
-                ? state && state.limit >= maxBranchItems
+                ? atLimit(state)
                   ? "Open in files"
                   : "Show more"
                 : n.name;
@@ -554,6 +605,12 @@ export function FolderMap({
           <Copy />
           Copy path
         </Button>
+        {item.kind === "folder" && !item.excluded && (
+          <Button size="sm" onClick={() => openFolder(item.path)}>
+            <FolderOpen />
+            Open in files
+          </Button>
+        )}
         {item.path !== root && (
           <Button size="sm" onClick={() => reveal(item)}>
             <FolderOpen />

@@ -120,7 +120,7 @@ class Page {
       path: folder,
       ...total,
       items: [...this.items],
-      leaders: this.leaders.sort(compare).slice(0, MAP_ITEMS),
+      leaders: this.leaders.sort(compare).slice(0, MAP_ITEMS).map(item => ({ ...item })),
       start,
       count: this.count,
     };
@@ -259,6 +259,17 @@ export class SpaceUsageScan {
     const finish = (total: Total, final: boolean): UsageFolder => {
       const result = page.finish(folder, total);
       if (!final) result.items = result.items.slice(0, 150);
+      // Reuse small directories retained by this walk. Never descend again
+      // to draw a tile, or send a recursive tree to the browser.
+      if (final) {
+        for (const item of result.leaders ?? []) {
+          if (item.kind !== "folder") continue;
+          const child = this.details.get(path.join(folder, item.name));
+          if (!child || child.size !== item.size) continue;
+          item.breakdown = child.items.filter(i => i.size > 0).sort(compare)
+            .slice(0, 6).map(({ name, size }) => ({ name, size }));
+        }
+      }
       if (overview) result.overview = overview.snapshot(final);
       return result;
     };

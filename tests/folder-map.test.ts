@@ -31,6 +31,8 @@ test("folder branches are lazy, bounded and never expand a directory link", asyn
   const pinned = await read(root, "limit=1&pin=.hidden");
   assert.equal(pinned.items[0].name, ".hidden");
   assert.equal(pinned.more, true);
+  const only = await read(sub, "limit=1&pin=deep.md");
+  assert.equal(only.more, false);
   await assert.rejects(read(root, "limit=99999"));
   await assert.rejects(read(root, "pin=../outside"));
   const branch = await read(sub);

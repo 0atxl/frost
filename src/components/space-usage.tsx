@@ -52,10 +52,24 @@ function percent(size: number, total: number) {
     ? "<0.1%"
     : value.toLocaleString(undefined, { maximumFractionDigits: 1 }) + "%";
 }
-function tint(name: string) {
-  let hash = 0;
-  for (const c of name) hash = (hash * 31 + c.charCodeAt(0)) | 0;
-  return "tone-" + (Math.abs(hash) % 6);
+// Keep the same hue across pages and resolve collisions among the leading tiles.
+function tileTones(items: UsageItem[]) {
+  const used = new Set<number>();
+  return items.map(({ name }) => {
+    if (used.size === 6) used.clear();
+    let tone = 0;
+    for (const c of name) tone = (tone * 31 + c.charCodeAt(0)) % 6;
+    while (used.has(tone)) tone = (tone + 1) % 6;
+    used.add(tone);
+    return tone;
+  });
+}
+function parentLabel(root: string, path: string) {
+  const parts = path.slice(root === "/" ? 1 : root.length + 1).split("/");
+  parts.pop();
+  if (!parts.length) return root.split("/").pop() || "/";
+  if (parts.length > 2) return "… / " + parts.slice(-2).join(" / ");
+  return parts.join(" / ");
 }
 function locate(folder: UsageFolder, item: UsageItem) {
   return { ...item, path: item.path ?? childPath(folder.path, item.name) };
@@ -85,6 +99,7 @@ function MapView({
     return () => observer.disconnect();
   }, []);
   const items = folder.leaders ?? folder.items;
+  const tones = useMemo(() => tileTones(items), [items]);
   const other = Math.max(
     0,
     folder.size - items.reduce((total, item) => total + item.size, 0),
@@ -109,7 +124,9 @@ function MapView({
       {!folder.size && (
         <span className="usage-map-empty">
           {provisional
-            ? "Waiting for a completed item…"
+            ? folder.overview?.largest.length
+              ? "View Largest files while folders are counted"
+              : "Waiting for a completed item…"
             : "No allocated file space"}
         </span>
       )}
@@ -132,6 +149,17 @@ function MapView({
             </div>
           );
         const item = locate(folder, items[index]);
+        const parts = folder.leaders?.[index].breakdown ?? [];
+        const sizes = parts.map((part) => part.size);
+        const rest = item.size - sizes.reduce((sum, size) => sum + size, 0);
+        const nested =
+          parts.length > 0 && rect.width >= 160 && rect.height >= 150
+            ? treemap(
+                [...sizes, Math.max(0, rest)],
+                rect.width - 20,
+                rect.height - 84,
+              )
+            : [];
         const label = [
           item.name,
           formatSize(item.size),
@@ -140,7 +168,7 @@ function MapView({
         return (
           <button
             key={item.path}
-            className={`usage-block ${tint(item.name)}`}
+            className={`usage-block tone-${tones[index]}`}
             style={style}
             aria-label={label}
             title={label}
@@ -167,6 +195,38 @@ function MapView({
             {rect.width >= 88 && rect.height >= 50 && (
               <small>{formatSize(item.size)}</small>
             )}
+            {nested.map(({ index: i, rect: child }) => {
+              const part = parts[i];
+              const name = part?.name ?? "Other items";
+              const size = formatSize(part?.size ?? rest);
+              const path = part && childPath(item.path, part.name);
+              return (
+                <span
+                  className="usage-subtile"
+                  key={i}
+                  aria-hidden="true"
+                  title={name + " · " + size}
+                  data-active={
+                    path &&
+                    (selected?.path === path ||
+                      selected?.path.startsWith(path + "/"))
+                  }
+                  style={{
+                    left: child.x + 10,
+                    top: child.y + 54,
+                    width: child.width,
+                    height: child.height,
+                  }}
+                >
+                  {child.width >= 62 && child.height >= 26 && (
+                    <span>{name}</span>
+                  )}
+                  {child.width >= 72 && child.height >= 48 && (
+                    <span>{size}</span>
+                  )}
+                </span>
+              );
+            })}
             {rect.width >= 105 && rect.height >= 88 && (
               <small>{percent(item.size, folder.size)}</small>
             )}
@@ -472,8 +532,6 @@ function Items({
               >
                 {rows.getVirtualItems().map((row) => {
                   const item = list[row.index];
-                  const parent =
-                    item.path.slice(0, item.path.lastIndexOf("/")) || "/";
                   const share = percent(item.size, total);
                   return (
                     <button
@@ -498,7 +556,9 @@ function Items({
                         <FileIcon kind={item.kind} />
                         <span>
                           {item.name}
-                          {display === "largest" && <small>{parent}</small>}
+                          {display === "largest" && (
+                            <small>{parentLabel(folder.path, item.path)}</small>
+                          )}
                         </span>
                         {item.isSymlink && (
                           <Link size={12} aria-label="Symbolic link" />
@@ -569,6 +629,8 @@ function Items({
       <div className="usage-selection">
         {selected && (
           <span className="usage-selected-name" title={selected.path}>
+            {display === "largest" &&
+              parentLabel(folder.path, selected.path) + " / "}
             {selected.name}
             {selected.readOnly && " · Read-only"}
           </span>
@@ -652,7 +714,7 @@ export function SpaceUsagePane(props: Props) {
             {view.stale
               ? "Rescanning · Showing previous results"
               : view.folder
-                ? "Provisional · Completed folders and files"
+                ? "Provisional · Counting files"
                 : "Scanning folder…"}
           </span>
           {!view.stale && view.folder?.overview?.branch && (

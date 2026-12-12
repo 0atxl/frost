@@ -95,6 +95,9 @@ export function runArchive(
         if (systemPath.test(source))
           throw new FileError("System interfaces cannot be used in archives.", 403);
         if (shelf) {
+          const parent = path.dirname(source);
+          if (await files.resolve(parent) !== parent)
+            throw new FileError("The shelf folder changed. Remove this item and add it again.", 409);
           const stat = await lstat(source, { bigint: true });
           const expected = operation.identities.get(input);
           if (!expected || deletionIdentity(stat) !== expected || selected.has(source))

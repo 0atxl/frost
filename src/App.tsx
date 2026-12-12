@@ -1920,7 +1920,7 @@ export function App({
           <div className="workspace">
             {map && (
               <FolderMap key={map.root} location={map} hidden={listHidden}
-                analyze={openSpaceUsage} close={returnToFiles} preview={setQuickLook}
+                analyze={openSpaceUsage} openFolder={go} close={returnToFiles} preview={setQuickLook}
                 resume={usage.view ? () => {
                   window.history.replaceState({frostIndex: navIndex, frostUsage: usage.view!.root}, "");
                   setMap(null);

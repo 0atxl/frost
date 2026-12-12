@@ -41,7 +41,9 @@ The development UI uses port 4317 and proxies the filesystem service on port 431
 ## Features
 
 - Full path entry, `~` expansion, back/forward/up navigation, Favorites, and pinned folders. Right-click a folder to pin or unpin it, or right-click empty space to pin the current folder.
-- Grid and list layouts, sorting, hidden files, and filename filtering within the current folder.
+- Grid and list layouts, sorting, hidden files, and filename filtering within the current folder. [Folder map and Space usage](#explore-storage) provide two ways to explore a folder.
+- Use Collections to group references, assign labels and filter by folder. Use the Shelf to gather files from several folders for a copy, move or grouped ZIP. Removing a reference leaves the file in place.
+- Paste a screenshot from the clipboard into a folder. Pin playing media to keep it available while browsing.
 - A Spotlight-style Find panel with fuzzy filename matching, text-content search, optional subfolders, keyboard navigation, and matching-line previews. Open it with Find or Ctrl/Cmd + K.
 - Drag-selection rectangles with edge scrolling, keyboard selection, copy/cut/paste, folder creation, and rename. Paste and Move to offer Keep Both, Skip, and Cancel remaining when names collide.
 - Longer copies, moves, and ZIP operations show activity in the Inspector or status bar. Pause stops at the next safe boundary. Resume continues the same job. Cancel keeps completed items. Details lists any partial output. Closing the tab or locking Frost cancels transfers and paused archive jobs.
@@ -95,6 +97,23 @@ The existing filter narrows the visible folder by filename. **Find** opens a com
 
 Search runs on demand without a persistent index. It returns up to 250 results, examines up to 10,000 entries, and stops at the next filesystem-operation boundary after ten seconds. Slow or disconnected network mounts can delay an operation. Cancel stops the request and further traversal once pending filesystem I/O finishes. Contents reads the first 256 KB and returns up to five matching lines per file. A small Partial results indicator appears when limits or skipped files affect the results; hover or focus it for details. Opening a content result shows the matching line in Quick View.
 
+## Explore storage
+
+Open **Actions → Show space usage** for the current folder, right-click another folder or use the analysis control on a mounted device. The scan stays on the selected mount, skips system interfaces and Frost's internal data, and does not follow symbolic links. Choose a nested mount separately to scan it.
+
+- **By folder** ranks direct children by allocated space. The treemap keeps the top 60 across list pages and groups any remaining space. Larger tiles can show one level of cached contents. Double-click a folder to go deeper and use the breadcrumb to return.
+- **Largest files** collects up to 30 provisional results and 500 final results from the whole scan. Filter this list by name, path, extension, minimum size and type. Hover a row for its full path.
+- **File types** includes all counted regular files. Choose a category to see its entries in Largest files. Small files in that category can fall outside the top 500.
+- **On disk** measures allocated blocks. Hard links share one allocation, attributed to the first path counted. Skipped entries can make totals incomplete. Free space applies to the volume. Moving files to Trash can leave those blocks in use.
+
+After the scan, select a result for **Quick View**, **Copy path**, **Reveal in folder** or **Show in map**. File changes are disabled during a scan. **Rescan** keeps the previous view visible while the new scan runs.
+
+Open **View options → Folder map** to explore without a recursive scan. Click a folder to expand or collapse it. Drag the background to pan, use the zoom controls, or recenter on the selection. Use the arrow keys to navigate and Space to preview a file. **Analyze this folder** starts a scan. **Back to scan** returns to the previous results when available.
+
+The map loads up to 24 items per step. Each branch displays up to 240 items and inspects at most 4,096 directory entries per request. **Open in files** takes you to the full folder. Very deep paths open up to 64 levels at a time. The map shows file lengths and loaded item counts. Use Space usage for allocated bytes.
+
+See the [Linux milestone and owner checklist](docs/linux-milestone.md) for release readiness.
+
 ## Thumbnail cache
 
 Grid view reuses thumbnails when you revisit a folder. Images, PDF pages, and video stills share a 32 MiB cache of compressed thumbnails per tab. The server has a separate 32 MiB cache for generated image thumbnails. Each cache holds up to 1,024 entries and drops the least recently used entries first. Decoding and displaying visible thumbnails uses additional memory.
@@ -129,6 +148,7 @@ Earlier private Trash contents remain under `FROST_DATA_DIR/trash`. They are inc
 | Copy / cut / paste                               | Ctrl/Cmd + C / X / V                 |
 | Rename                                           | F2                                   |
 | Move to Trash                                    | Delete                               |
+| Request permanent deletion with confirmation     | Shift + Delete                       |
 | Show hidden files                                | Ctrl/Cmd + Shift + .                 |
 | Close Quick View / clear selection / cancel drag | Escape                               |
 
@@ -137,7 +157,7 @@ Earlier private Trash contents remain under `FROST_DATA_DIR/trash`. They are inc
 - Linux desktop integration only. Phones, internal tabs, and remote sharing are deferred.
 - Find does not index the filesystem, extract text from PDF/Office documents, or search inside archives. The toolbar filter still searches only filenames in the open folder.
 - Browser media playback depends on installed browser codecs. Use Open in default app for unsupported movies. Password-protected PDFs need an external reader.
-- Text previews stop at 256 KB. Very large images keep their file icon. Folder sizes are not calculated recursively.
+- Text previews stop at 256 KB. Very large images keep their file icon. Grid and list views leave recursive folder sizes to the on-demand Space usage scan.
 - Moves across filesystems check file contents, ownership, permissions, extended attributes, link targets and directory entries before removing the source. Frost declines a cross-filesystem move that would split hard links. If a file is open for writing or the filesystem cannot exclude writers, cleanup stops and Details reports what remains. A selection containing a mount point must be transferred in separate parts. System Trash support depends on the mount and the desktop.
 - Cross-filesystem moves create new inodes. Ownership, extended attributes, ACLs and hard-link relationships can differ at the destination. Folder copies and same-filesystem moves require the mount to support Linux no-replace rename.
 - No directory merging, overwrite workflow, filesystem repair, drive formatting, or phone management.

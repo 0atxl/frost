@@ -39,7 +39,7 @@ export interface UsageFolder {
   path: string;
   items: UsageItem[];
   /** Fixed chart sample independent of the current list cursor. */
-  leaders?: UsageItem[];
+  leaders?: (UsageItem & { breakdown?: Pick<UsageItem, "name" | "size">[] })[];
   overview?: UsageOverview;
   size: number;
   skipped: number;

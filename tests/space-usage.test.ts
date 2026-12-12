@@ -105,6 +105,10 @@ test("the first walk finds nested files early, ranks by allocation and keeps bou
   assert.equal(summary.largest.length, 500);
   assert.equal(summary.largest[0].path, recording);
   assert.equal(summary.counted, result.size);
+  assert.deepEqual(result.leaders?.[0].breakdown, [
+    { name: "media", size: result.size },
+  ]);
+  assert.ok(!("breakdown" in result.items[0]));
   assert.equal(summary.types.find((t) => t.kind === "text")?.count, 506);
   assert.equal(
     summary.types.find((t) => t.kind === "video")?.size,

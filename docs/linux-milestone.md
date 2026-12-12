@@ -2,6 +2,12 @@
 
 Baseline [e687825](https://github.com/0atxl/frost/commit/e687825). Target version 0.2.0 is provisional. Keep main’s version unchanged until sign-off.
 
+## Status on 12 December 2026
+
+Phases 1–4 are implemented on [codex/linux-space-and-folder-map](https://github.com/0atxl/frost/tree/codex/linux-space-and-folder-map). For phase 5, use [GitHub Actions](https://github.com/0atxl/frost/actions/workflows/ci.yml?query=branch%3Acodex%2Flinux-space-and-folder-map) for the full suite and build. Check the latest commit before sign-off. The [first integrated run](https://github.com/0atxl/frost/actions/runs/48935875859) passed. A focused Chromium inspection with disposable files covered the analyzer, following a file into the map, Quick View, returning to a scan, rescan, branch expansion, collapse and zoom. Both wide light and narrow dark layouts were inspected.
+
+Phase 6 is open. Use `npm run dev` on the branch for this pass. The existing local production build can predate this work. The released package remains at 0.1.0. Phases 7–8 await owner sign-off.
+
 ## Delivery order
 
 1. **File safety.** Preserve the selected identity through rename and shelf ZIP, flag stale references, and protect the unsaved draft when resolving a text conflict.

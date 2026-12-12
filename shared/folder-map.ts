@@ -14,6 +14,7 @@ export interface FolderBranch {
   path: string;
   items: BranchItem[];
   more: boolean;
+  inspectionLimit?: boolean;
   skipped: number;
 }
 

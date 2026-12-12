@@ -99,7 +99,13 @@ export async function folderBranch(
     const directory = await fs.opendir(anchor);
     for await (const child of directory) {
       signal.throwIfAborted();
-      if (++inspected > 4096 || nodes.size >= limit) {
+      if (++inspected > 4096) {
+        more = true;
+        break;
+      }
+      if (nodes.has(child.name) || (!hidden && child.name.startsWith(".")))
+        continue;
+      if (nodes.size >= limit) {
         more = true;
         break;
       }
@@ -113,7 +119,13 @@ export async function folderBranch(
         Number(b.kind === "folder") - Number(a.kind === "folder") ||
         a.name.localeCompare(b.name),
     );
-    return { path: location, items, more, skipped };
+    return {
+      path: location,
+      items,
+      more,
+      skipped,
+      inspectionLimit: inspected > 4096,
+    };
   } finally {
     await dir.close();
   }

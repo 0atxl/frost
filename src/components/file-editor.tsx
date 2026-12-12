@@ -25,7 +25,7 @@ export function FileEditor({ file, refresh, close, draftMemory }: { file: FileEn
   const [conflict, setConflict] = useState<TextSnapshot | null>(recoveredText?.conflict ?? null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
-  const [discard, setDiscard] = useState(false);
+  const [discard, setDiscard] = useState<"close" | "disk" | null>(null);
   const session = useRef<AbortController | null>(null);
   const saving = useRef(false);
   const text = editableText(file);
@@ -103,8 +103,19 @@ export function FileEditor({ file, refresh, close, draftMemory }: { file: FileEn
   }
   const requestClose = () => {
     if (saving.current) return;
-    if (dirty) setDiscard(true);
+    if (discard) setDiscard(null);
+    else if (dirty) setDiscard("close");
     else close();
+  };
+  const confirmDiscard = () => {
+    if (discard === "close") return close();
+    if (discard === "disk" && conflict) {
+      setBase(conflict);
+      setDraft(conflict.text);
+      setConflict(null);
+      setError("");
+      setDiscard(null);
+    }
   };
   return <Dialog open onOpenChange={(open) => { if (!open) requestClose(); }}>
     <DialogContent className="file-editor" showCloseButton={!busy}>
@@ -113,11 +124,11 @@ export function FileEditor({ file, refresh, close, draftMemory }: { file: FileEn
       {!info && !base && !error && <p role="status">Opening file…</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
       {discard && <div>
-        <p>Discard your unsaved edits?</p>
-        <div className="dialog-actions"><Button variant="outline" onClick={() => setDiscard(false)}>Keep editing</Button>
-          <Button variant="danger" onClick={close}>Discard edits</Button></div>
+        <p role="alert">{discard === "disk" ? "Discard your unsaved draft and use the version shown from disk?" : "Discard your unsaved edits?"}</p>
+        <div className="dialog-actions"><Button autoFocus variant="outline" onClick={() => setDiscard(null)}>Keep editing</Button>
+          <Button variant="danger" onClick={confirmDiscard}>{discard === "disk" ? "Discard draft and use disk version" : "Discard edits"}</Button></div>
       </div>}
-      <div hidden={discard}><fieldset disabled={busy || discard} className="editor-content">
+      <div hidden={!!discard}><fieldset disabled={busy || !!discard} className="editor-content">
         {info?.kind === "image" && <ImageEditor remember={rememberCopy} initial={recoveredCopy?.edits.kind === "image" ? recoveredCopy.edits : undefined} info={info} save={(edits) => void save(edits)} />}
         {info?.kind === "pdf" && <PdfPageEditor remember={rememberCopy} initial={recoveredCopy?.edits.kind === "pdf" ? recoveredCopy.edits : undefined} count={info.pages} url={fileUrl(file)} save={(edits) => void save(edits)} />}
         {base && <>
@@ -130,10 +141,7 @@ export function FileEditor({ file, refresh, close, draftMemory }: { file: FileEn
           </>}
           <div className="dialog-actions">
             <Button variant="outline" onClick={downloadDraft}>Download draft</Button>
-            {conflict && <Button variant="outline" onClick={() => {
-              if (!window.confirm("Discard your unsaved draft and use the version on disk?")) return;
-              setBase(conflict); setDraft(conflict.text); setConflict(null); setError("");
-            }}>Use disk version</Button>}
+            {conflict && <Button variant="outline" onClick={() => setDiscard("disk")}>Use disk version</Button>}
             <Button variant="default" disabled={!dirty} onClick={() => void save()}>
               {conflict ? "Save draft over shown version" : "Save changes"}
             </Button>

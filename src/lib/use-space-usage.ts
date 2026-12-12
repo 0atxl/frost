@@ -71,9 +71,12 @@ export function useSpaceUsage() {
               s.overview = event.folder.overview;
             } else if (path === s.root) event.folder.overview = s.overview;
             if (!cursor) {
-              // Keep at most four first pages for breadcrumb navigation.
-              if (s.cached.size >= 4)
-                s.cached.delete(s.cached.keys().next().value!);
+              // Keep the scan root and three branch pages. Returning to
+              // the root must not trigger a second walk of the entire tree.
+              if (s.cached.size >= 4) {
+                const oldest = [...s.cached.keys()].find((key) => key !== s.root);
+                if (oldest) s.cached.delete(oldest);
+              }
               s.cached.set(path, event.folder);
             }
             if (returnTo && returnTo !== path) {
