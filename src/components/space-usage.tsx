@@ -10,9 +10,13 @@ import {
   ArrowLeft,
   ChevronLeft,
   ChevronRight,
+  Copy,
   FolderOpen,
   Link,
   LoaderCircle,
+  Network,
+  RefreshCw,
+  ScanEye,
   Trash2,
 } from "lucide-react";
 import type {
@@ -20,13 +24,27 @@ import type {
   UsageFolder,
   UsageItem,
 } from "../../shared/space-usage";
+import type { FileEntry, FileKind } from "../../shared/types";
 import type { UsageView } from "../lib/use-space-usage";
+import { childPath, useExplorerPreview } from "../lib/explorer";
 import { formatSize } from "../lib/utils";
 import { treemap } from "../lib/treemap";
 import { FileIcon } from "./file-icon";
 import { Button } from "./ui/button";
 import { Tip } from "./ui/tooltip";
 
+type Mode = "folder" | "largest" | "types";
+const kinds: Record<FileKind, string> = {
+  folder: "Folders",
+  image: "Images",
+  video: "Video",
+  audio: "Audio",
+  pdf: "PDF",
+  text: "Text",
+  code: "Code",
+  archive: "Archives",
+  unknown: "Other files",
+};
 function percent(size: number, total: number) {
   if (!size || !total) return "0%";
   const value = (size / total) * 100;
@@ -34,6 +52,15 @@ function percent(size: number, total: number) {
     ? "<0.1%"
     : value.toLocaleString(undefined, { maximumFractionDigits: 1 }) + "%";
 }
+function tint(name: string) {
+  let hash = 0;
+  for (const c of name) hash = (hash * 31 + c.charCodeAt(0)) | 0;
+  return "tone-" + (Math.abs(hash) % 6);
+}
+function locate(folder: UsageFolder, item: UsageItem) {
+  return { ...item, path: item.path ?? childPath(folder.path, item.name) };
+}
+type Located = ReturnType<typeof locate>;
 
 function MapView({
   folder,
@@ -43,9 +70,9 @@ function MapView({
   provisional,
 }: {
   folder: UsageFolder;
-  selected: string | null;
-  select: (item: UsageItem) => void;
-  open: (item: UsageItem) => void;
+  selected?: Located;
+  select: (item: Located) => void;
+  open: (item: Located) => void;
   provisional: boolean;
 }) {
   const element = useRef<HTMLDivElement>(null);
@@ -57,12 +84,21 @@ function MapView({
     observer.observe(element.current!);
     return () => observer.disconnect();
   }, []);
-  const boxes = useMemo(() => {
-    const sizes = folder.items.map((item) => item.size);
-    // On paginated folders reserve the actual share of items on other pages.
-    sizes.push(Math.max(0, folder.size - sizes.reduce((sum, n) => sum + n, 0)));
-    return treemap(sizes, bounds.width, bounds.height);
-  }, [folder, bounds]);
+  const items = folder.leaders ?? folder.items;
+  const other = Math.max(
+    0,
+    folder.size - items.reduce((total, item) => total + item.size, 0),
+  );
+  const boxes = useMemo(
+    () =>
+      treemap(
+        [...items.map((i) => i.size), other],
+        bounds.width,
+        bounds.height,
+      ),
+    [items, other, bounds],
+  );
+  const remaining = `${(folder.count - items.length).toLocaleString()} other items · ${formatSize(other)}`;
   return (
     <div
       className="usage-map"
@@ -70,59 +106,55 @@ function MapView({
       role="group"
       aria-label="Space usage treemap"
     >
-      {folder.size === 0 && (
+      {!folder.size && (
         <span className="usage-map-empty">
           {provisional
-            ? "No allocated file space counted yet"
+            ? "Waiting for a completed item…"
             : "No allocated file space"}
         </span>
       )}
       {boxes.map(({ index, rect }) => {
-        const item = folder.items[index];
         const style = {
           left: rect.x,
           top: rect.y,
           width: rect.width,
           height: rect.height,
         };
-        if (!item)
+        if (!items[index])
           return (
             <div
               key="other"
               className="usage-other"
               style={style}
-              title={
-                provisional ? "Other completed items" : "Items on other pages"
-              }
+              title={remaining}
             >
-              {rect.width >= 120 && rect.height >= 40 &&
-                (provisional ? "Other completed items" : "Items on other pages")}
+              {rect.width >= 94 && rect.height >= 48 && remaining}
             </div>
           );
-        const label =
-          item.name +
-          " · " +
-          formatSize(item.size) +
-          " · " +
-          percent(item.size, folder.size);
+        const item = locate(folder, items[index]);
+        const label = [
+          item.name,
+          formatSize(item.size),
+          percent(item.size, folder.size),
+        ].join(" · ");
         return (
           <button
-            key={"item:" + item.name}
-            className={`usage-block tint-${index % 4}`}
+            key={item.path}
+            className={`usage-block ${tint(item.name)}`}
             style={style}
             aria-label={label}
             title={label}
-            aria-pressed={selected === item.name}
             tabIndex={-1}
-            onClick={(event) => {
-              event.currentTarget.focus({ preventScroll: true });
-              select(item);
-            }}
+            aria-pressed={
+              selected?.path === item.path ||
+              !!selected?.path.startsWith(item.path + "/")
+            }
+            onClick={() => select(item)}
             onDoubleClick={() => open(item)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && item.kind === "folder" && !event.repeat) {
-                event.preventDefault();
-                open(item);
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                if (!e.repeat) open(item);
               }
             }}
           >
@@ -132,8 +164,11 @@ function MapView({
                 <span>{item.name}</span>
               </span>
             )}
-            {rect.width >= 88 && rect.height >= 48 && (
+            {rect.width >= 88 && rect.height >= 50 && (
               <small>{formatSize(item.size)}</small>
+            )}
+            {rect.width >= 105 && rect.height >= 88 && (
+              <small>{percent(item.size, folder.size)}</small>
             )}
           </button>
         );
@@ -142,62 +177,147 @@ function MapView({
   );
 }
 
+interface Props {
+  view: UsageView;
+  show: (path: string, cursor?: UsageCursor) => void;
+  close: () => void;
+  refresh: () => void;
+  reveal: (item: Located) => void;
+  map: (item?: Located) => void;
+  preview: (file: FileEntry) => void;
+  copyPath: (path: string) => void;
+  busy: boolean;
+  deleteItem: (item: Located, permanent: boolean) => void;
+}
+
 function Items({
+  view,
   folder,
   show,
   reveal,
-  provisional,
+  map,
+  preview,
+  copyPath,
   busy,
   deleteItem,
-}: {
-  folder: UsageFolder;
-  show: (name: string, cursor?: UsageCursor) => void;
-  reveal: (item: UsageItem) => void;
-  provisional: boolean;
-  busy: boolean;
-  deleteItem: (item: UsageItem, permanent: boolean) => void;
-}) {
-  const [selectedName, setSelectedName] = useState<string | null>(null);
-  const selected = folder.items.find((item) => item.name === selectedName);
+}: Props & { folder: UsageFolder }) {
+  const overview = folder.overview;
+  const [mode, setMode] = useState<Mode>("folder");
+  const [choice, choose] = useState<Located>();
+  const [query, setQuery] = useState("");
+  const [min, setMin] = useState("");
+  const [kind, setKind] = useState("");
   const scroll = useRef<HTMLDivElement>(null);
+  const provisional = view.scanning;
+  const display = overview ? mode : "folder";
+  const list = useMemo(() => {
+    if (display === "types") return [];
+    const needle = query.trim().toLowerCase();
+    const source =
+      display === "largest"
+        ? overview!.largest.filter(
+            (item) =>
+              (!kind || item.kind === kind) &&
+              item.size >= Number(min) * 1024 ** 2 &&
+              (!needle || item.path!.toLowerCase().includes(needle)),
+          )
+        : folder.items;
+    return source.map((item) => locate(folder, item));
+  }, [folder, display, overview, query, min, kind]);
+  const height = display === "largest" ? 44 : 32;
   const rows = useVirtualizer({
-    count: folder.items.length,
-    getItemKey: (index) => folder.items[index].name,
-    estimateSize: () => 26,
+    count: list.length,
+    getItemKey: (index) => list[index].path,
+    estimateSize: () => height,
     getScrollElement: () => scroll.current,
     overscan: 6,
   });
-  function canOpen(item: UsageItem | undefined): item is UsageItem {
-    return !provisional && item?.kind === "folder" && !item.excluded;
+  useEffect(() => {
+    rows.measure();
+    if (scroll.current) scroll.current.scrollTop = 0;
+  }, [display, query, min, kind, rows]);
+  const selected =
+    choice &&
+    (list.find(
+      (i) =>
+        i.path === choice.path &&
+        i.deletionIdentity === choice.deletionIdentity,
+    ) ??
+      (display === "folder" &&
+      folder.leaders?.some(
+        (i) =>
+          i.name === choice.name &&
+          i.deletionIdentity === choice.deletionIdentity,
+      )
+        ? choice
+        : undefined));
+  const quickView = useExplorerPreview(preview, selected?.path ?? "");
+  const selectable = !provisional && !!selected && !selected.excluded;
+  const canPreview =
+    selectable &&
+    selected.kind !== "folder" &&
+    !selected.isSymlink &&
+    !!selected.deletionIdentity;
+  const canDelete =
+    selectable && !busy && !!selected.deletionIdentity && !selected.readOnly;
+  function change(next: Mode) {
+    setMode(next);
+    choose(undefined);
   }
-  function open(item: UsageItem) {
-    if (canOpen(item))
-      show((folder.path === "/" ? "" : folder.path) + "/" + item.name);
+  function open(item: Located) {
+    if (provisional || item.excluded) return;
+    if (item.kind === "folder") show(item.path);
+    else if (!item.isSymlink && item.deletionIdentity) void quickView(item);
   }
-  const canDelete = !provisional && !busy && !!selected?.deletionIdentity && !selected.excluded;
-  function deleteFromKeys(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key !== "Delete" || event.repeat || event.defaultPrevented ||
-        event.altKey || event.ctrlKey || event.metaKey || !canDelete || !selected)
+  function keys(event: KeyboardEvent<HTMLDivElement>) {
+    if (
+      event.repeat ||
+      event.defaultPrevented ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey ||
+      !selected
+    )
       return;
     const target = event.target;
-    if (!(target instanceof HTMLElement) || !event.currentTarget.contains(target) ||
-        target.isContentEditable || target.closest("input,textarea,select,[role='textbox']") ||
-        document.querySelector('[role="menu"],[role="dialog"],[role="alertdialog"]'))
+    if (
+      !(target instanceof HTMLElement) ||
+      !event.currentTarget.contains(target) ||
+      target.isContentEditable ||
+      target.closest("input,textarea,select,[role='textbox']") ||
+      document.querySelector(
+        '[role="menu"],[role="dialog"],[role="alertdialog"]',
+      )
+    )
       return;
-    event.preventDefault();
-    deleteItem(selected, event.shiftKey);
+    if (event.key === "Delete" && canDelete) {
+      event.preventDefault();
+      deleteItem(selected, event.shiftKey);
+    } else if (
+      event.code === "Space" &&
+      target.closest(".usage-row,.usage-block") &&
+      canPreview
+    ) {
+      event.preventDefault();
+      open(selected);
+    }
   }
   function move(event: KeyboardEvent, index: number) {
     const positions: Record<string, number> = {
       ArrowUp: index - 1,
       ArrowDown: index + 1,
       Home: 0,
-      End: folder.items.length - 1,
+      End: list.length - 1,
     };
+    if (event.key === "Enter") {
+      event.preventDefault();
+      if (!event.repeat) open(list[index]);
+      return;
+    }
     const next = positions[event.key];
     if (next === undefined) return;
     event.preventDefault();
-    const target = Math.max(0, Math.min(folder.items.length - 1, next));
+    const target = Math.max(0, Math.min(list.length - 1, next));
     rows.scrollToIndex(target, { align: "auto" });
     requestAnimationFrame(() =>
       scroll.current
@@ -206,91 +326,216 @@ function Items({
     );
   }
   function page(direction: UsageCursor["direction"]) {
-    if (provisional) return;
     const item = direction === "before" ? folder.items[0] : folder.items.at(-1);
-    if (item)
+    if (item && !provisional)
       show(folder.path, { name: item.name, size: item.size, direction });
   }
+  const total = display === "folder" ? folder.size : overview!.counted;
   return (
-    <div className="usage-results" onKeyDown={deleteFromKeys}>
+    <div className="usage-results" onKeyDown={keys}>
+      <div className="usage-tools">
+        {overview ? (
+          <>
+            <div
+              className="usage-modes"
+              role="group"
+              aria-label="Explore disk usage"
+            >
+              {(["folder", "largest", "types"] as const).map((m) => (
+                <button
+                  key={m}
+                  aria-pressed={mode === m}
+                  onClick={() => change(m)}
+                >
+                  {
+                    {
+                      folder: "By folder",
+                      largest: "Largest files",
+                      types: "File types",
+                    }[m]
+                  }
+                </button>
+              ))}
+            </div>
+            <span>
+              {formatSize(overview.counted)} on disk ·{" "}
+              {overview.fileCount.toLocaleString()} files
+            </span>
+            {overview.free !== undefined && (
+              <span>{formatSize(overview.free)} free on volume</span>
+            )}
+            {overview.excluded > 0 && <span>{overview.excluded} excluded</span>}
+          </>
+        ) : (
+          <Button
+            size="sm"
+            disabled={provisional}
+            onClick={() => show(view.root)}
+          >
+            <ArrowLeft />
+            Scan root
+          </Button>
+        )}
+        {folder.skipped > 0 && (
+          <span className="usage-warning">
+            {folder.skipped.toLocaleString()} skipped
+          </span>
+        )}
+      </div>
       <div className="usage-views">
         <MapView
           folder={folder}
-          selected={selected?.name ?? null}
-          select={(item) => {
-            setSelectedName(item.name);
-            rows.scrollToIndex(folder.items.indexOf(item), { align: "auto" });
-          }}
-          open={open}
+          selected={selected}
           provisional={provisional}
+          open={open}
+          select={(item) => {
+            setMode("folder");
+            choose(item);
+            const index = folder.items.findIndex((i) => i.name === item.name);
+            if (index >= 0)
+              requestAnimationFrame(() =>
+                rows.scrollToIndex(index, { align: "auto" }),
+              );
+          }}
         />
         <div
           className="usage-list"
           role="group"
           aria-label="Items by space used"
         >
+          {display === "largest" && overview && (
+            <div className="usage-filter">
+              <input
+                aria-label="Filter by name, path or extension"
+                placeholder="Name, path or .ext"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+              <input
+                aria-label="Minimum size in MB"
+                type="number"
+                min="0"
+                placeholder="Min MB"
+                value={min}
+                onChange={(e) => setMin(e.target.value)}
+              />
+              <select
+                aria-label="File type"
+                value={kind}
+                onChange={(e) => setKind(e.target.value)}
+              >
+                <option value="">All types</option>
+                {overview.types.map((t) => (
+                  <option key={t.kind} value={t.kind}>
+                    {kinds[t.kind]}
+                  </option>
+                ))}
+              </select>
+              <span>
+                {list.length.toLocaleString()} matches in{" "}
+                {overview.largest.length < overview.fileCount
+                  ? `top ${overview.largest.length} files`
+                  : "all counted files"}
+              </span>
+            </div>
+          )}
           <div className="usage-columns usage-head">
-            <span>Name</span>
-            <span>Size</span>
-            <span>%</span>
+            <span>{display === "types" ? "Type" : "Name"}</span>
+            <span>On disk</span>
+            <span>Share</span>
           </div>
           <div className="usage-scroll" ref={scroll}>
-            <div style={{ height: rows.getTotalSize(), position: "relative" }}>
-              {rows.getVirtualItems().map((row) => {
-                const item = folder.items[row.index];
-                return (
-                  <button
-                    key={item.name}
-                    className="usage-columns usage-row"
-                    data-row={row.index}
-                    style={{ transform: `translateY(${row.start}px)` }}
-                    aria-pressed={selected?.name === item.name}
-                    onFocus={() => setSelectedName(item.name)}
-                    onClick={() => setSelectedName(item.name)}
-                    onDoubleClick={() => open(item)}
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter" && canOpen(item)) {
-                        event.preventDefault();
-                        if (!event.repeat) open(item);
-                        return;
-                      }
-                      move(event, row.index);
-                    }}
-                    title={
-                      item.excluded
-                        ? item.name + " · Excluded from this scan"
-                        : item.name
-                    }
-                  >
-                    <span className="row-name">
-                      <FileIcon kind={item.kind} />
-                      <span>{item.name}</span>
-                      {item.isSymlink && (
-                        <Link size={12} aria-label="Symbolic link" />
-                      )}
-                    </span>
-                    <span>
-                      {item.excluded ? "Excluded" : formatSize(item.size)}
-                    </span>
-                    <span>{percent(item.size, folder.size)}</span>
-                  </button>
-                );
-              })}
-            </div>
-            {folder.count === 0 && (
-              <p className="usage-list-empty">No items to show</p>
-            )}
-            {folder.count > 0 && !folder.items.length && (
-              <Button
-                size="sm"
-                disabled={provisional}
-                onClick={() => show(folder.path)}
+            {display === "types" ? (
+              overview?.types.map((t) => (
+                <button
+                  key={t.kind}
+                  className="usage-columns usage-type"
+                  title={`See largest ${kinds[t.kind].toLowerCase()}`}
+                  onClick={() => {
+                    setKind(t.kind);
+                    setQuery("");
+                    setMin("");
+                    change("largest");
+                  }}
+                >
+                  <span>
+                    <FileIcon kind={t.kind} />
+                    {kinds[t.kind]} · {t.count.toLocaleString()}
+                  </span>
+                  <span>{formatSize(t.size)}</span>
+                  <span>{percent(t.size, total)}</span>
+                </button>
+              ))
+            ) : (
+              <div
+                style={{ height: rows.getTotalSize(), position: "relative" }}
               >
-                Return to first page
-              </Button>
+                {rows.getVirtualItems().map((row) => {
+                  const item = list[row.index];
+                  const parent =
+                    item.path.slice(0, item.path.lastIndexOf("/")) || "/";
+                  const share = percent(item.size, total);
+                  return (
+                    <button
+                      key={item.path}
+                      className="usage-columns usage-row"
+                      data-row={row.index}
+                      style={{
+                        height,
+                        transform: `translateY(${row.start}px)`,
+                      }}
+                      aria-pressed={selected?.path === item.path}
+                      onFocus={() => choose(item)}
+                      onClick={() => choose(item)}
+                      onDoubleClick={() => open(item)}
+                      onKeyDown={(e) => move(e, row.index)}
+                      title={
+                        item.path +
+                        (item.excluded ? " · Excluded from this scan" : "")
+                      }
+                    >
+                      <span className="row-name">
+                        <FileIcon kind={item.kind} />
+                        <span>
+                          {item.name}
+                          {display === "largest" && <small>{parent}</small>}
+                        </span>
+                        {item.isSymlink && (
+                          <Link size={12} aria-label="Symbolic link" />
+                        )}
+                      </span>
+                      <span>
+                        {item.excluded ? "Excluded" : formatSize(item.size)}
+                        {!item.excluded && (
+                          <span className="usage-track">
+                            <i
+                              style={{
+                                width: total
+                                  ? (item.size / total) * 100 + "%"
+                                  : 0,
+                              }}
+                            />
+                          </span>
+                        )}
+                      </span>
+                      <span>{share}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            {!(display === "types" ? overview?.types.length : list.length) && (
+              <p className="usage-list-empty">
+                {provisional ? "Counting files…" : "No items to show"}
+                {!provisional && display === "folder" && folder.count > 0 && (
+                  <Button size="sm" onClick={() => show(folder.path)}>
+                    Return to first page
+                  </Button>
+                )}
+              </p>
             )}
           </div>
-          {folder.count > folder.items.length && (
+          {display === "folder" && folder.count > folder.items.length && (
             <div className="usage-pages">
               <Button
                 size="icon"
@@ -300,13 +545,7 @@ function Items({
               >
                 <ChevronLeft />
               </Button>
-              <span
-                title={
-                  provisional
-                    ? "Pagination is available when the scan finishes."
-                    : undefined
-                }
-              >
+              <span>
                 {(folder.start + 1).toLocaleString()}–
                 {(folder.start + folder.items.length).toLocaleString()} of{" "}
                 {folder.count.toLocaleString()}
@@ -316,7 +555,8 @@ function Items({
                 size="icon"
                 aria-label="Next items"
                 disabled={
-                  provisional || folder.start + folder.items.length >= folder.count
+                  provisional ||
+                  folder.start + folder.items.length >= folder.count
                 }
                 onClick={() => page("after")}
               >
@@ -327,16 +567,46 @@ function Items({
         </div>
       </div>
       <div className="usage-selection">
-        {selected && <span className="usage-selected-name" title={selected.name}>{selected.name}</span>}
-        <Button size="sm" disabled={!canOpen(selected)} onClick={() => selected && open(selected)}>
-          <FolderOpen size={14} /> Open folder
-        </Button>
+        {selected && (
+          <span className="usage-selected-name" title={selected.path}>
+            {selected.name}
+            {selected.readOnly && " · Read-only"}
+          </span>
+        )}
+        {selectable && selected && (
+          <>
+            {selected.kind === "folder" || canPreview ? (
+              <Button size="sm" onClick={() => open(selected)}>
+                {selected.kind === "folder" ? (
+                  <>
+                    <FolderOpen />
+                    Open folder
+                  </>
+                ) : (
+                  <>
+                    <ScanEye />
+                    Quick View
+                  </>
+                )}
+              </Button>
+            ) : null}
+            <Button size="sm" onClick={() => copyPath(selected.path)}>
+              <Copy />
+              Copy path
+            </Button>
+            <Button size="sm" onClick={() => map(selected)}>
+              <Network />
+              Show in map
+            </Button>
+          </>
+        )}
         <Button
           size="sm"
           disabled={provisional || !selected}
-          onClick={() => !provisional && selected && reveal(selected)}
+          onClick={() => selected && reveal(selected)}
         >
-          <FolderOpen size={14} /> Reveal in folder
+          <FolderOpen />
+          Reveal in folder
         </Button>
         <Button
           size="sm"
@@ -344,29 +614,16 @@ function Items({
           aria-keyshortcuts="Delete"
           onClick={() => canDelete && selected && deleteItem(selected, false)}
         >
-          <Trash2 size={14} /> Move to Trash
+          <Trash2 />
+          Move to Trash
         </Button>
       </div>
     </div>
   );
 }
 
-export function SpaceUsagePane({
-  view,
-  show,
-  close,
-  reveal,
-  busy,
-  deleteItem,
-}: {
-  view: UsageView;
-  show: (path: string, cursor?: UsageCursor) => void;
-  close: () => void;
-  reveal: (item: UsageItem) => void;
-  busy: boolean;
-  deleteItem: (item: UsageItem, permanent: boolean) => void;
-}) {
-  const scanning = view.scanning;
+export function SpaceUsagePane(props: Props) {
+  const { view, close, refresh, map } = props;
   const back = useRef<HTMLButtonElement>(null);
   useEffect(() => {
     back.current?.focus({ preventScroll: true });
@@ -375,18 +632,34 @@ export function SpaceUsagePane({
     <section className="space-usage" aria-label="Space usage">
       <div className="usage-heading">
         <h2>Space usage</h2>
+        <Button size="sm" onClick={() => map()}>
+          <Network />
+          Folder map
+        </Button>
+        <Button size="sm" disabled={view.scanning} onClick={refresh}>
+          <RefreshCw />
+          Rescan
+        </Button>
         <Button ref={back} size="sm" onClick={close}>
-          <ArrowLeft size={14} /> Back to files
+          <ArrowLeft />
+          Back to files
         </Button>
       </div>
-      {scanning && (
+      {view.scanning && (
         <div className="usage-progress">
           <span>
             <LoaderCircle size={14} className="spin" />
-            {view.folder
-              ? "Provisional results · Completed top-level items only"
-              : "Scanning folder…"}
+            {view.stale
+              ? "Rescanning · Showing previous results"
+              : view.folder
+                ? "Provisional · Completed folders and files"
+                : "Scanning folder…"}
           </span>
+          {!view.stale && view.folder?.overview?.branch && (
+            <span className="usage-branch" title={view.folder.overview.branch}>
+              {view.folder.overview.branch}
+            </span>
+          )}
           <Button variant="outline" size="sm" onClick={close}>
             Cancel scan
           </Button>
@@ -394,18 +667,14 @@ export function SpaceUsagePane({
       )}
       {view.folder ? (
         <Items
-          key={JSON.stringify([view.path, view.folder.start])}
+          key={JSON.stringify([view.folder.path, view.folder.start])}
+          {...props}
           folder={view.folder}
-          show={show}
-          reveal={reveal}
-          provisional={scanning}
-          busy={busy}
-          deleteItem={deleteItem}
         />
       ) : (
         <div className="usage-message">
-          {scanning ? (
-            <span>Waiting for the first item to finish…</span>
+          {view.scanning ? (
+            "Reading entries…"
           ) : (
             <span role="alert">{view.error}</span>
           )}
@@ -422,16 +691,15 @@ export function UsageStatus({ view }: { view: UsageView }) {
       <>
         <LoaderCircle size={11} className="spin" />
         {view.scanned.toLocaleString()} entries scanned
-        {view.folder && <> · {formatSize(view.folder.size)} provisional</>}
       </>
     );
   if (!view.folder) return null;
-  const { count, size, skipped } = view.folder;
+  const { count, size, skipped, linkLimit } = view.folder;
   return (
     <>
       {skipped > 0 && (
         <Tip
-          label={`${skipped.toLocaleString()} entries could not be counted.${view.folder.linkLimit ? " This scan reached its hard-link tracking limit." : ""}`}
+          label={`${skipped.toLocaleString()} entries could not be counted.${linkLimit ? " Hard-link tracking limit reached." : ""}`}
         >
           <span className="usage-partial" tabIndex={0}>
             Partial results

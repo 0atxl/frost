@@ -45,6 +45,7 @@ import {
   Layers,
   Eye,
   LayoutGrid,
+  Network,
   List,
   Star,
 } from "lucide-react";
@@ -62,6 +63,7 @@ export type FileAction =
   | "open"
   | "preview"
   | "info"
+  | "folder-map"
   | "space-usage"
   | "rename"
   | "copy"
@@ -92,6 +94,7 @@ const actions: {
     icon: SquareArrowOutUpRight,
   },
   { id: "pin", label: "Pin folder", icon: Star },
+  { id: "folder-map", label: "Folder map", icon: Network },
   { id: "space-usage", label: "Show space usage", icon: HardDrive },
   { id: "external", label: "Open in default app", icon: ExternalLink },
   { id: "open-with", label: "Open with…", icon: ExternalLink },
@@ -113,7 +116,7 @@ export function fileActionsFor(
   const [file] = selection;
   const count = selection.length;
   const available = actions.filter((action) =>
-    action.id === "open" || action.id === "new-tab" || action.id === "pin" || action.id === "space-usage"
+    action.id === "open" || action.id === "new-tab" || action.id === "pin" || (action.id === "space-usage" || action.id === "folder-map")
       ? count === 1 && file?.kind === "folder"
       : action.id === "preview" ||
           action.id === "external" ||
@@ -141,7 +144,16 @@ export function fileActionsFor(
       });
     }
   }
-  return available;
+  const groups: FileAction[][] = [
+    ["open", "new-tab", "preview", "external", "open-with", "info"],
+    ["folder-map", "space-usage", "pin"],
+    ["rename", "copy", "cut", "move", "copy-path"],
+    ["add-to-collection", "add-to-shelf"],
+    ["convert", "remove-metadata", "compress", "extract"],
+    ["trash"],
+  ];
+  return groups.flatMap((group, index) => available.filter(action => group.includes(action.id))
+    .map((action, position) => ({...action, divider: index > 0 && position === 0})));
 }
 export function fileActionDisabled(
   action: FileAction,
@@ -149,7 +161,7 @@ export function fileActionDisabled(
   readOnly = false,
   busy = false,
 ) {
-  if (action === "space-usage")
+  if (action === "space-usage" || action === "folder-map")
     return files.some((file) => !file.accessible || file.isSymlink);
   if (action === "add-to-collection" || action === "add-to-shelf")
     return !files.some((file) => file.kind !== "folder");
@@ -923,7 +935,7 @@ function FileBrowserContents({
         >
           {contextFiles.length ? (
             contextActions.map(
-              ({ id, label, icon: Icon, shortcut }) =>
+              ({ id, label, icon: Icon, shortcut, divider }) =>
                 id === "open-with" ? (
                   <OpenWithSubmenu
                     key={id}
@@ -934,7 +946,7 @@ function FileBrowserContents({
                 ) : (
                   <Context.Item
                     key={id}
-                    className={`menu-item ${id === "trash" ? "menu-danger" : ""}`}
+                    className={`menu-item ${divider ? "menu-group-start" : ""} ${id === "trash" ? "menu-danger" : ""}`}
                     disabled={fileActionDisabled(id, contextFiles, readOnly, busy)}
                     onSelect={() => onAction(id, contextFiles)}
                   >

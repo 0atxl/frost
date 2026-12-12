@@ -1,11 +1,12 @@
 import * as Dropdown from "@radix-ui/react-dropdown-menu";
-import { Check, ChevronDown, LayoutGrid, List } from "lucide-react";
+import { Check, ChevronDown, LayoutGrid, List, Network } from "lucide-react";
 import type { SortBy } from "../lib/utils";
 import { Button } from "./ui/button";
 
 export function ViewOptions({
   view,
   onViewChange,
+  onMap,
   sort,
   onSort,
   direction,
@@ -14,6 +15,7 @@ export function ViewOptions({
   onShowKindChange,
 }: {
   view: "list" | "grid";
+  onMap: () => void;
   onViewChange: (view: "list" | "grid") => void;
   sort: SortBy;
   onSort: (sort: SortBy) => void;
@@ -55,6 +57,7 @@ export function ViewOptions({
               </Dropdown.RadioItem>
             ))}
           </Dropdown.RadioGroup>
+          <Dropdown.Item className="menu-item" onSelect={onMap}><Network size={15}/>Folder map</Dropdown.Item>
           <Dropdown.Separator className="menu-separator" />
           <Dropdown.Label className="menu-label">Sort by</Dropdown.Label>
           {(["name", "modified", "size", "type"] as const).map((column) => (

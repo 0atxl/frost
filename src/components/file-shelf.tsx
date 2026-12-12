@@ -1,3 +1,5 @@
+import { useEffect, useState } from "react";
+import { api } from "../lib/api";
 import { Layers, X } from "lucide-react";
 import type { FileEntry } from "../../shared/types";
 import { FileIcon } from "./file-icon";
@@ -21,6 +23,28 @@ export function FileShelf({ entries, open, setOpen, destination, busy, transferT
   runHere: (action: "copy" | "move" | "zip") => void;
   save: () => void;
 }) {
+  const [issues, setIssues] = useState<Map<string,string>>(new Map());
+  useEffect(() => {
+    if (!open) return;
+    const request = new AbortController();
+    // Check one at a time so the shelf doesn't consume the folder browser's I/O slots.
+    setIssues(new Map());
+    void (async () => {
+      for (const file of entries.values()) {
+        if (request.signal.aborted) break;
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(4000)]);
+        let message = "";
+        try {
+          const current = await api.entry(file.path, signal);
+          if (!current.deletionIdentity || file.deletionIdentity !== current.deletionIdentity)
+            message = "Replaced · Remove and add again";
+          else if (!current.accessible) message = "Unavailable";
+        } catch { message = "Could not verify source"; }
+        if (message && !request.signal.aborted) setIssues(old => new Map(old).set(file.path,message));
+      }
+    })();
+    return () => request.abort();
+  },[entries,open]);
   const count = entries.size;
   const canWrite = !!count && !!destination && !busy;
   return (
@@ -49,7 +73,7 @@ export function FileShelf({ entries, open, setOpen, destination, busy, transferT
                 {Array.from(entries.values(), ({ name, path, kind }) => (
                   <li key={path}>
                     <FileIcon kind={kind} />
-                    <div><strong>{name}</strong><span>{path}</span></div>
+                    <div><strong>{name}</strong><span>{path}</span>{issues.has(path) && <span className="shelf-issue">{issues.get(path)}</span>}</div>
                     <Button size="icon" aria-label={`Remove ${path} from shelf`} title="Remove from shelf" onClick={() => remove(path)}>
                       <X size={14} />
                     </Button>

@@ -19,6 +19,7 @@ import { listArchive, runArchive } from "./archives.js";
 import { OperationJobs } from "./progress.js";
 import type { OperationControl } from "./operation-control.js";
 import type { ProgressListener } from "../shared/progress.js";
+import { folderBranch } from "./folder-map.js";
 import { SpaceUsage } from "./space-usage.js";
 import { FolderWatches } from "./folder-watch.js";
 import { deleteFiles } from "./deletion.js";
@@ -361,7 +362,7 @@ export async function createApp(options: AppOptions) {
           json(res, applications);
           return;
         }
-        if (req.method === "GET" && url.pathname === "/api/list") {
+        if (req.method === "GET" && ["/api/list", "/api/branch", "/api/entry"].includes(url.pathname)) {
           if (res.destroyed) return;
           if (listJobs >= 3)
             throw new FileError("Other folders are still loading. Try refreshing shortly.", 429);
@@ -377,7 +378,11 @@ export async function createApp(options: AppOptions) {
           lock.streams.set(stop, cookie);
           listJobs++;
           try {
-            const listing = await files.list(
+            const listing = url.pathname === "/api/branch"
+              ? await folderBranch(files, input, url.searchParams, controller.signal)
+              : url.pathname === "/api/entry"
+                ? await files.entry(input, controller.signal)
+                : await files.list(
               input,
               url.searchParams.get("hidden") === "1",
               controller.signal,

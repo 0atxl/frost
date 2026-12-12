@@ -12,6 +12,7 @@ import type {
   FindResponse,
 } from "../../shared/types";
 import { OperationCanceled, type ConflictAnswer, type ControlAction, type OperationEvent, type OperationProgress } from "../../shared/progress";
+import type { FolderBranch } from "../../shared/folder-map";
 import type { UsageCursor, UsageEvent } from "../../shared/space-usage";
 import type {
   CollectionAddOutcome, CollectionAddResult, CollectionCatalog, CollectionEvent, CollectionFilterEvent,
@@ -245,6 +246,10 @@ export const api = {
     token = session.token;
     return session;
   },
+  branch: (root: string, path: string, hidden: boolean, limit: number, pin: string, signal: AbortSignal) =>
+    request<FolderBranch>(`/api/branch?${new URLSearchParams({ root, path, hidden: hidden ? "1" : "0", limit: String(limit), pin })}`, { signal }),
+  entry: (path: string, signal?: AbortSignal) =>
+    request<FileEntry>(`/api/entry?${new URLSearchParams({ path })}`, { signal }),
   list: (path: string, hidden: boolean, signal?: AbortSignal) =>
     request<DirectoryListing>(
       `/api/list?${new URLSearchParams({ path, hidden: hidden ? "1" : "0" })}`,

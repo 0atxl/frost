@@ -1,8 +1,9 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { LoaderCircle } from "lucide-react";
 import { COLLECTION_FILTER_KINDS, type CollectionFilterSettings, type SavedCollectionFilter } from "../../shared/collections";
 import { api } from "../lib/api";
 import { Button } from "./ui/button";
+import { FolderOpen } from "lucide-react";
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from "./ui/dialog";
 
 export type FilterAction = { type: "create" } | { type: "edit" | "delete"; filter: SavedCollectionFilter };
@@ -27,6 +28,7 @@ export function CollectionFilterDialog({ action, folderChoices, labels, saved, d
   const [folders, setFolders] = useState(filter?.folders ?? []);
   const [includeSubfolders, setIncludeSubfolders] = useState(filter?.includeSubfolders ?? false);
   const [folderPath, setFolderPath] = useState("");
+  const [picking, setPicking] = useState(false);
   const [kind, setKind] = useState<NonNullable<CollectionFilterSettings["kind"]> | "">(filter?.kind ?? "");
   const [days, setDays] = useState(filter?.modifiedWithinDays?.toString() ?? "");
   const [label, setLabel] = useState(filter?.label ?? "");
@@ -122,6 +124,10 @@ export function CollectionFilterDialog({ action, folderChoices, labels, saved, d
                     ))}
                   </div>
                 )}
+                <Button size="sm" type="button" variant="outline" aria-expanded={picking}
+                  onClick={()=>setPicking(old=>!old)}><FolderOpen/>{picking?"Close picker":"Browse folders"}</Button>
+                {picking && <FolderPicker start={folderChoices.find(c=>c.name==="Current folder")?.path ?? folderChoices[0]?.path ?? "/"}
+                  add={path=>{toggleFolder(path,true);setPicking(false);}}/>}
                 <div className="collection-filter-path">
                   <label className="dialog-field">
                     Folder path
@@ -183,4 +189,31 @@ export function CollectionFilterDialog({ action, folderChoices, labels, saved, d
       </DialogContent>
     </Dialog>
   );
+}
+
+function FolderPicker({start,add}:{start:string;add:(path:string)=>void}) {
+  const [path,setPath]=useState(start);
+  const [listing,setListing]=useState<import("../../shared/types").DirectoryListing>();
+  const [error,setError]=useState("");
+  useEffect(()=>{
+    const request=new AbortController();
+    setListing(undefined);
+    setError("");
+    api.list(path,false,AbortSignal.any([request.signal,AbortSignal.timeout(15000)])).then(data=>{
+      if(!request.signal.aborted)setListing(data);
+    }).catch(error=>{if(!request.signal.aborted)setError(error.message);});
+    return ()=>request.abort();
+  },[path]);
+  const children=listing?.entries.filter(e=>e.kind==="folder"&&!e.isSymlink&&e.accessible)
+    .sort((a,b)=>a.name.localeCompare(b.name));
+  return <div className="folder-picker">
+    <span>{path}</span>
+    {error?<p role="alert">{error}</p>:listing?<>
+      <div className="folder-choices">
+        {listing.parent && <Button size="sm" type="button" onClick={()=>setPath(listing.parent!)}>↑ Parent folder</Button>}
+        {children?.map(c=><Button key={c.path} size="sm" type="button" onClick={()=>setPath(c.path)}><FolderOpen/>{c.name}</Button>)}
+      </div>
+      <Button size="sm" variant="outline" type="button" onClick={()=>add(listing.path)}>Choose this folder</Button>
+    </>:<span role="status">Loading folders…</span>}
+  </div>;
 }

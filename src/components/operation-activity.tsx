@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } fro
 import { Check, ChevronDown, CircleAlert, Pause, Play } from "lucide-react";
 import type { Activity, Operations } from "../lib/operations";
 import type { ConflictChoice, TransferConflict } from "../../shared/progress";
+import { toast } from "./ui/notifications";
 import { api } from "../lib/api";
 import { formatSize, shortenPath } from "../lib/utils";
 import { Button } from "./ui/button";
@@ -212,7 +213,11 @@ export function OperationDetails({ operations }: { operations: Operations }) {
               </ul>
               {item.partialPaths.length > 0 && <>
                 <p>Partial contents may remain in:</p>
-                <ul>{item.partialPaths.map((path) => <li key={path}><code>{path}</code></li>)}</ul>
+                <ul>{item.partialPaths.map((path) => <li key={path}><code>{path}</code>
+                  <Button size="sm" onClick={async () => {
+                    try { await navigator.clipboard.writeText(path); toast.success("Recovery path copied"); }
+                    catch { toast.error("Select the recovery path to copy it manually."); }
+                  }}>Copy path</Button></li>)}</ul>
               </>}
               <Button size="sm" variant="outline" onClick={() => operations.dismiss(item.id)}>Dismiss result</Button>
             </section>

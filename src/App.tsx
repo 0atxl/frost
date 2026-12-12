@@ -20,6 +20,7 @@ import {
   Bookmark,
   BookmarkPlus,
   Check,
+  ChartPie,
   ChevronLeft,
   ChevronRight,
   CircleAlert,
@@ -93,6 +94,7 @@ import { ViewOptions } from "./components/view-options";
 import { FindPanel } from "./components/find-panel";
 import { Operations } from "./lib/operations";
 import { OperationActivity, OperationDetails, OperationStatus, TransferConflictDialog } from "./components/operation-activity";
+import { FolderMap, type MapLocation } from "./components/folder-map";
 import { SpaceUsagePane, UsageStatus } from "./components/space-usage";
 import { useSpaceUsage } from "./lib/use-space-usage";
 import { useFolderRefresh } from "./lib/use-folder-refresh";
@@ -156,7 +158,8 @@ export function App({
   const transferRequest = useRef<AbortController | null>(null);
   useEffect(() => () => transferRequest.current?.abort(), []);
   const usage = useSpaceUsage();
-  const analyzing = !!usage.view;
+  const [map, setMap] = useState<MapLocation | null>(null);
+  const analyzing = !!usage.view || !!map;
   const [revealPath, setRevealPath] = useState<string | null>(null);
   const [revealedHiddenFolder, setRevealedHiddenFolder] = useState<string | null>(null);
   const onRevealed = useCallback(() => setRevealPath(null), []);
@@ -267,7 +270,7 @@ export function App({
     };
   }, [path, browsingFiles, listedPath]);
   const currentPath = listing?.path || path;
-  const toolbarPath = usage.view?.path ?? currentPath;
+  const toolbarPath = map?.root ?? usage.view?.path ?? currentPath;
   const listHidden = hidden || revealedHiddenFolder === path || revealedHiddenFolder === currentPath;
   const crumbsRef = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -398,7 +401,8 @@ export function App({
       const next = new URLSearchParams(window.location.search).get("path");
       if (!next) return;
       const root = event.state?.frostUsage;
-      if (typeof root === "string") usage.open(root);
+      setMap(event.state?.frostMap ?? null);
+      if (typeof root === "string" && !event.state?.frostMap) usage.open(root);
       else usage.close();
       setNavIndex(Number(event.state?.frostIndex) || 0);
       setShowTrash(false);
@@ -500,6 +504,7 @@ export function App({
       const next = destination.startsWith("/") ? destination : destination.trim();
       const leavingUsage = !!window.history.state?.frostUsage;
       usage.close();
+      setMap(null);
       if (pendingSelection.current?.reveal) pendingSelection.current = null;
       setRevealPath(null);
       setRevealedHiddenFolder(null);
@@ -548,17 +553,30 @@ export function App({
       ),
     [listing, query, sort, direction],
   );
-  function openSpaceUsage(root: string) {
-    if (!browsingFiles) return;
+  // Both explorers share a temporary history entry above the preserved file list.
+  function explore(root: string, location?: MapLocation) {
+    setMap(location ?? null);
+    if (!location) usage.open(root);
+    const state = { frostUsage: root, frostMap: location };
+    if (window.history.state?.frostUsage) {
+      window.history.replaceState({ ...state, frostIndex: navIndex }, "");
+      return;
+    }
     const index = navIndex + 1;
     history.current = [...history.current.slice(0, index), currentPath];
     setNavIndex(index);
     setNavLength(history.current.length);
-    window.history.pushState({ frostIndex: index, frostUsage: root }, "",
+    window.history.pushState({ frostIndex: index, ...state }, "",
       `?${new URLSearchParams({ path: currentPath })}`);
-    usage.open(root);
+  }
+  function openSpaceUsage(root: string) {
+    explore(root);
+  }
+  function openMap(root: string, target?: Pick<UsageItem,"path"|"deletionIdentity">) {
+    explore(root, { root, target: target?.path, identity: target?.deletionIdentity });
   }
   function showTrashFolder() {
+    setMap(null);
     if (window.history.state?.frostUsage)
       window.history.replaceState({ frostIndex: navIndex }, "");
     usage.close();
@@ -567,6 +585,7 @@ export function App({
     setShowTrash(true);
   }
   function openCollections() {
+    setMap(null);
     if (window.history.state?.frostUsage)
       window.history.replaceState({ frostIndex: navIndex }, "");
     usage.close();
@@ -584,19 +603,15 @@ export function App({
     focusFileList();
   }
   function returnToFiles() {
+    setMap(null);
     usage.close();
     if (window.history.state?.frostUsage) window.history.back();
     else focusFileList();
   }
-  function revealUsageItem(item: UsageItem) {
-    if (!usage.view) return;
-    const parent = usage.view.path;
-    revealItem((parent === "/" ? "" : parent) + "/" + item.name, item.name);
-  }
-  function revealItem(target: string, name: string) {
+  function revealItem(target: string, name: string, deletionIdentity?: string) {
     const parent = target.slice(0, target.lastIndexOf("/")) || "/";
     go(parent);
-    pendingSelection.current = { path: target, name, reveal: true };
+    pendingSelection.current = { path: target, name, deletionIdentity, reveal: true };
     if (!hidden && name.startsWith(".")) setRevealedHiddenFolder(parent);
   }
   function changeHidden(value: boolean) {
@@ -608,9 +623,9 @@ export function App({
     [browsingFiles, listing, selected],
   );
   const collectionReferences = collections.visibleReferences;
-  const quickViewFiles = useMemo(() => showCollections
+  const quickViewFiles = useMemo(() => analyzing ? [] : showCollections
     ? collectionReferences?.flatMap((item) => item.status === "available" ? [item.file] : []) ?? []
-    : visible.filter((file) => file.kind !== "folder"), [showCollections, collectionReferences, visible]);
+    : visible.filter((file) => file.kind !== "folder"), [analyzing, showCollections, collectionReferences, visible]);
   const focusedFile = selectedFiles.length === 1 ? selectedFiles[0] : null;
   const cutPaths = useMemo(
     () =>
@@ -737,6 +752,7 @@ export function App({
       return;
     }
     const file = files[0];
+    if (action === "folder-map") openMap(file.path);
     if (action === "space-usage") openSpaceUsage(file.path);
     if (action === "compress" || action === "extract") {
       void archive(action, files.map((file) => file.path));
@@ -867,7 +883,7 @@ export function App({
     const view = usage.view;
     if (!view?.folder || view.scanning || item.excluded || !item.deletionIdentity) return;
     beginDeletion([{
-      path: (view.path === "/" ? "" : view.path) + "/" + item.name,
+      path: item.path ?? (view.path === "/" ? "" : view.path) + "/" + item.name,
       name: item.name,
       deletionIdentity: item.deletionIdentity,
     }], permanent);
@@ -1033,7 +1049,7 @@ export function App({
       if (!(target instanceof HTMLElement) || target.closest('[role="menu"],.operation-details,.transfer-conflict,.media-preview,.miniplayer,[data-edit-file]')) return;
       if (event.code === "Space" && target.closest(".shelf-trigger")) return;
       const input = isEditable(target);
-      if (analyzing) {
+      if (analyzing && !quickLook) {
         if (event.key === "Escape" && !input) returnToFiles();
         if (event.key === "/" && !input) {
           event.preventDefault();
@@ -1191,7 +1207,7 @@ export function App({
   };
   function openCrumb(destination: string) {
     const scan = usage.view;
-    if (scan && withinFolder(scan.root, destination))
+    if (!map && scan && withinFolder(scan.root, destination))
       usage.show(destination);
     else go(destination);
   }
@@ -1280,8 +1296,8 @@ export function App({
               <div className="sidebar-group">
                 <span className="section-label">Devices</span>
                 {devices.map((device) => (
+                  <div className="device-row" key={device.id}>
                   <button
-                    key={device.id}
                     className={cn(
                       "nav-item",
                       !showTrash && !showCollections && device.path === toolbarPath && "active",
@@ -1298,6 +1314,12 @@ export function App({
                     <span>{device.name}</span>
                     {device.readOnly && <LockKeyhole size={11} />}
                   </button>
+                  {device.path && browsingFiles && <Tip label="Show space usage">
+                    <Button size="icon" aria-label={`Analyze ${device.name}`} onClick={() => openSpaceUsage(device.path!)}>
+                      <ChartPie size={14}/>
+                    </Button>
+                  </Tip>}
+                  </div>
                 ))}
                 {deviceError && (
                   <span className="device-note">Devices unavailable</span>
@@ -1369,7 +1391,7 @@ export function App({
                 <Button
                   size="icon"
                   aria-label="Parent folder"
-                  disabled={usage.view ? usage.view.path === usage.view.root : !listing?.parent || !browsingFiles}
+                  disabled={!!map || (usage.view ? usage.view.path === usage.view.root : !listing?.parent || !browsingFiles)}
                   onClick={() => usage.view
                     ? usage.show(usage.view.path.slice(0, usage.view.path.lastIndexOf("/")) || "/")
                     : listing?.parent && go(listing.parent)}
@@ -1513,6 +1535,7 @@ export function App({
                   <ViewOptions
                     view={view}
                     onViewChange={setView}
+                    onMap={() => openMap(currentPath, focusedFile ?? undefined)}
                     sort={sort}
                     onSort={onSort}
                     direction={direction}
@@ -1616,10 +1639,12 @@ export function App({
                             </Dropdown.Item>
                           </>
                         )}
+                        {browsingFiles && <Dropdown.Item className="menu-item" disabled={!listing}
+                          onSelect={() => openSpaceUsage(currentPath)}><HardDrive size={15}/>Show space usage</Dropdown.Item>}
                         <Dropdown.Item
                           className="menu-item"
-                          disabled={showCollections ? collections.catalog.loading : analyzing || loading || !!busy}
-                          onSelect={showCollections ? collections.refresh : refresh}
+                          disabled={showCollections ? collections.catalog.loading : !!map || (usage.view ? usage.view.scanning : loading || !!busy)}
+                          onSelect={showCollections ? collections.refresh : usage.view ? usage.refresh : refresh}
                         >
                           <RefreshCw size={15} />
                           <span>Refresh</span>
@@ -1727,7 +1752,7 @@ export function App({
                               : "Selected items"}
                         </Dropdown.Label>
                         {actionsPage === "selection" && browsingFiles ? (
-                          fileActionsFor(selectedFiles).map(({ id, label, icon: Icon, shortcut }) =>
+                          fileActionsFor(selectedFiles, listing?.entries).map(({ id, label, icon: Icon, shortcut, divider }) =>
                             id === "open-with" ? (
                               <OpenWithSubmenu
                                 key={id}
@@ -1742,6 +1767,7 @@ export function App({
                                 key={id}
                                 className={cn(
                                   "menu-item",
+                                  divider && "menu-group-start",
                                   id === "trash" && "menu-danger",
                                 )}
                                 disabled={
@@ -1892,15 +1918,32 @@ export function App({
             </div>
           </header>
           <div className="workspace">
+            {map && (
+              <FolderMap key={map.root} location={map} hidden={listHidden}
+                analyze={openSpaceUsage} close={returnToFiles} preview={setQuickLook}
+                resume={usage.view ? () => {
+                  window.history.replaceState({frostIndex: navIndex, frostUsage: usage.view!.root}, "");
+                  setMap(null);
+                } : undefined}
+                reveal={item => revealItem(item.path, item.name, item.deletionIdentity)}
+                copyPath={copyPath}/>
+            )}
             {usage.view && (
+              <div className={map ? "suspended-scan" : "active-scan"}>
               <SpaceUsagePane
                 view={usage.view}
                 show={usage.show}
                 close={returnToFiles}
-                reveal={revealUsageItem}
+                refresh={usage.refresh}
+                reveal={item => revealItem(item.path, item.name, item.deletionIdentity)}
+                preview={setQuickLook}
+                copyPath={copyPath}
+                map={item => openMap(usage.view!.root, item ?? (usage.view!.path !== usage.view!.root
+                  ? {path:usage.view!.path} : undefined))}
                 busy={!!busy}
                 deleteItem={deleteUsageItem}
               />
+              </div>
             )}
             {showCollections ? (
               <CollectionsPane
@@ -1910,6 +1953,7 @@ export function App({
                 folderChoices={[
                   ...session.places,
                   ...pins,
+                  { name: "Filesystem", path: session.root },
                   ...(listing ? [{ name: "Current folder", path: listing.path }] : []),
                 ]}
                 saved={collections.saved}
@@ -2194,7 +2238,7 @@ export function App({
               }}
             />
             <span className="status-count" aria-live="polite">
-              {usage.view ? <UsageStatus view={usage.view} /> : busy && !["Copying files", "Moving files", "Creating ZIP", "Extracting archive"].includes(busy) ? (
+              {map ? "Folder map" : usage.view ? <UsageStatus view={usage.view} /> : busy && !["Copying files", "Moving files", "Creating ZIP", "Extracting archive"].includes(busy) ? (
                 <>
                   <LoaderCircle size={11} className="spin" />
                   {busy}…
