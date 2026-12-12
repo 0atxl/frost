@@ -90,7 +90,7 @@ export function shelfRequestLimits(paths: string[], destination: string, identit
     new TextEncoder().encode(progressBody(data)).length > MAX_JSON_BODY_BYTES;
   // Copy and move have the same encoded length.
   const transferTooLarge = exceedsLimit(transferData(paths, destination, "move", true, true, identities));
-  return { transferTooLarge, zipTooLarge: transferTooLarge && exceedsLimit({ paths, destination }) };
+  return { transferTooLarge, zipTooLarge: exceedsLimit({ paths, destination, identities }) };
 }
 
 async function operation<T>(url: string, data: Record<string, unknown>, onProgress?: OnProgress,
@@ -330,10 +330,10 @@ export const api = {
       { method: "POST", headers: { "Content-Type": "image/png" }, body: png },
     );
   },
-  rename: (path: string, name: string) =>
-    post<FileEntry>("/api/rename", { path, name }),
-  compress: (paths: string[], onProgress?: OnProgress, destination?: string) =>
-    operation<Pick<FileEntry, "name" | "path" | "deletionIdentity">>("/api/compress", { paths, destination }, onProgress),
+  rename: (path: string, name: string, identity?: string) =>
+    post<FileEntry>("/api/rename", { path, name, identity: identity ?? "" }),
+  compress: (paths: string[], onProgress?: OnProgress, destination?: string, identities?: string[]) =>
+    operation<Pick<FileEntry, "name" | "path" | "deletionIdentity">>("/api/compress", { paths, destination, identities }, onProgress),
   extract: (path: string, onProgress?: OnProgress) =>
     operation<Pick<FileEntry, "name" | "path" | "deletionIdentity">>("/api/extract", { path }, onProgress),
   transfer: (paths: string[], destination: string, mode: "copy" | "move", onProgress?: OnProgress,

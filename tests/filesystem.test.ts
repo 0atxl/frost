@@ -20,6 +20,23 @@ async function fixture(t: test.TestContext) {
   await files.initialize();
   return { temp, root, data, files };
 }
+test("rename and shelf ZIP reject a new occupant of the selected name", async (t) => {
+  const { root, files } = await fixture(t);
+  const source = path.join(root, "notes.txt");
+  await fs.writeFile(source, "original");
+  const identity = (await files.entry(source)).deletionIdentity!;
+  await fs.rename(source, source + ".old");
+  await fs.writeFile(source, "replacement");
+  await assert.rejects(files.rename(source, "renamed.txt", identity), /changed/);
+  const shelf = { shelfDestination: root, identities: new Map([[source, identity]]) };
+  await assert.rejects(runArchive(files, shelf, [source]), /shelf file changed/);
+  assert.deepEqual((await fs.readdir(root)).sort(), ["notes.txt", "notes.txt.old"]);
+  assert.equal(await fs.readFile(source, "utf8"), "replacement");
+  shelf.identities.set(source, (await files.entry(source)).deletionIdentity!);
+  const archive = await runArchive(files, shelf, [source]);
+  assert.ok((await fs.stat(archive.path)).size > 0);
+});
+
 test("listing includes metadata, counts hidden files, and handles Unicode names", async (t) => {
   const { root, files } = await fixture(t);
   await fs.writeFile(path.join(root, "notes-日本語.md"), "hello");

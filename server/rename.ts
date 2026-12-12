@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
-import { FileError, mountId } from "./filesystem.js";
+import { deletionIdentity, FileError, mountId } from "./filesystem.js";
 
 interface RenameDirectory {
   location: string;
@@ -19,7 +19,7 @@ interface RenameEntry {
 
 export class NameConflict extends Error {}
 
-export async function renameNoReplace(source: string, destination: string) {
+export async function renameNoReplace(source: string, destination: string, identity?: string) {
   async function parent(file: string): Promise<RenameDirectory> {
     const location = path.dirname(file);
     const handle = await fs.open(location, 0o10000000 | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
@@ -29,6 +29,8 @@ export async function renameNoReplace(source: string, destination: string) {
   const from = await parent(source);
   const to = path.dirname(destination) === from.location ? from : await parent(destination);
   const stat = await fs.lstat(source, { bigint: true });
+  if (identity !== undefined && (!identity || deletionIdentity(stat) !== identity))
+    throw new FileError("The selected item changed. Refresh and select it again before renaming.", 409);
   const worker = startRenames();
   try {
     if (!await worker.move({ parent: from, name: path.basename(source) },

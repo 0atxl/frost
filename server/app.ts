@@ -119,6 +119,12 @@ function paths(value: unknown): string[] {
     throw new FileError("Select between 1 and 500 items.");
   return [...new Set(value)] as string[];
 }
+function selectionIds(value: unknown, inputs: string[], original: unknown) {
+  if (!Array.isArray(value) || value.length !== inputs.length ||
+      !Array.isArray(original) || original.length !== inputs.length || value.some(id => typeof id !== "string"))
+    throw new FileError("Refresh Frost and select the files again.", 409);
+  return new Map(inputs.map((source, index) => [source, value[index] as string]));
+}
 function deletionTargets(value: unknown): DeletionTarget[] {
   if (!Array.isArray(value) || !value.length || value.length > 500)
     throw new FileError("Select between 1 and 500 items.");
@@ -718,7 +724,7 @@ export async function createApp(options: AppOptions) {
             return;
           }
           if (url.pathname === "/api/rename") {
-            json(res, await files.rename(string(data.path), string(data.name)));
+            json(res, await files.rename(string(data.path), string(data.name), string(data.identity)));
             return;
           }
           if (url.pathname === "/api/operation-control") {
@@ -741,7 +747,10 @@ export async function createApp(options: AppOptions) {
           }
           if (url.pathname === "/api/compress") {
             const inputs = paths(data.paths);
-            const operation = data.destination === undefined ? "compress" : { shelfDestination: string(data.destination) };
+            const operation = data.destination === undefined ? "compress" : {
+              shelfDestination: string(data.destination),
+              identities: selectionIds(data.identities, inputs, data.paths),
+            };
             const compress = (report?: ProgressListener, control?: OperationControl) =>
               runArchive(files, operation, inputs, report, control);
             if (data.progress === true) {
@@ -771,11 +780,7 @@ export async function createApp(options: AppOptions) {
               throw new FileError("Refresh Frost and select the items again before moving them.", 409);
             let identities: Map<string, string> | undefined;
             if (data.identities !== undefined) {
-              if (!Array.isArray(data.identities) || data.identities.length !== inputs.length ||
-                  (data.paths as string[]).length !== inputs.length || data.identities.some((id) => typeof id !== "string"))
-                throw new FileError("Invalid transfer selection.");
-              const ids: string[] = data.identities;
-              identities = new Map(inputs.map((source, index) => [source, ids[index]]));
+              identities = selectionIds(data.identities, inputs, data.paths);
             }
             const interactive = data.progress === true && data.conflicts === true;
             const transfer = (report?: ProgressListener, control?: OperationControl) =>

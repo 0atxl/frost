@@ -782,7 +782,7 @@ export function App({
     try {
       const result =
         action === "compress"
-          ? await api.compress(paths, activity.onProgress, destination)
+          ? await api.compress(paths, activity.onProgress, destination, destination ? paths.map(path => shelf.get(path)?.deletionIdentity ?? "") : undefined)
           : await api.extract(paths[0], activity.onProgress);
       if (browserView.current?.directory === (destination ?? currentPath)) pendingSelection.current = result;
       const message = action === "compress"
@@ -1003,6 +1003,7 @@ export function App({
         const file = await api.rename(
           dialog.files[0].path,
           dialog.value.trim(),
+          dialog.files[0].deletionIdentity,
         );
         toast.success("File renamed");
         pendingSelection.current = file;

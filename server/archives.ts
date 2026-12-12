@@ -77,7 +77,7 @@ export async function listArchive(files: FileSystem, input: string, signal: Abor
 
 export function runArchive(
   files: FileSystem,
-  operation: "compress" | "extract" | { shelfDestination: string },
+  operation: "compress" | "extract" | { shelfDestination: string; identities: ReadonlyMap<string, string> },
   inputs: string[],
   report?: ProgressListener,
   control?: OperationControl,
@@ -86,6 +86,7 @@ export function runArchive(
     report?.({ processedBytes: 0, totalBytes: null, phase: "preparing" });
     const shelf = typeof operation === "object";
     const selected = new Set<string>();
+    const versions: Record<string, string> = {};
     for (const input of inputs) {
       await control?.checkpoint();
       try {
@@ -93,6 +94,13 @@ export function runArchive(
         const source = shelf ? files.expand(input) : await files.mutationPath(input);
         if (systemPath.test(source))
           throw new FileError("System interfaces cannot be used in archives.", 403);
+        if (shelf) {
+          const stat = await lstat(source, { bigint: true });
+          const expected = operation.identities.get(input);
+          if (!expected || deletionIdentity(stat) !== expected || selected.has(source))
+            throw new FileError("This shelf file changed. Remove it and add it again.", 409);
+          versions[source] = `${stat.dev}:${stat.ino}:${stat.ctimeNs}`;
+        }
         selected.add(source);
       } catch (error) {
         if (!shelf) throw error;
@@ -185,7 +193,7 @@ export function runArchive(
         path.dirname(files.dataDir) === parent
           ? path.basename(files.dataDir)
           : undefined;
-      const selection = shelf ? { operation: "shelf-zip", sources } : { operation, names };
+      const selection = shelf ? { operation: "shelf-zip", sources, versions } : { operation, names };
       child.stdin.end(JSON.stringify({ ...selection, parent, dataDir: files.dataDir, stem, reserved, progress: !!report, controlled: !!control }));
     });
     const target = path.join(parent, output.name);

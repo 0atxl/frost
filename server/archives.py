@@ -459,6 +459,8 @@ def create_zip(job, directory):
         for path, member in members.items():
             with shelf_input(path, member) as source:
                 info = os.fstat(source.fileno())
+                if job["versions"].get(path) != f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}":
+                    raise ValueError(f"The shelf file changed: {path}")
                 expected[path] = version(info)
                 progress.total += info.st_size
     else:

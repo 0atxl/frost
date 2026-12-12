@@ -487,12 +487,17 @@ export class FileSystem {
       return this.entry(dest);
     });
   }
-  async rename(input: string, name: string) {
+  async rename(input: string, name: string, identity?: string) {
     return this.exclusive(async () => {
       const source = await this.mutationPath(input);
-      if (name === path.basename(source)) return this.entry(source);
+      if (name === path.basename(source)) {
+        const item = await this.entry(source);
+        if (identity !== undefined && (!identity || identity !== item.deletionIdentity))
+          throw new FileError("The selected item changed. Refresh and select it again.", 409);
+        return item;
+      }
       const target = await this.destination(path.dirname(source), name);
-      await renameNoReplace(source, target);
+      await renameNoReplace(source, target, identity);
       return this.entry(target);
     });
   }

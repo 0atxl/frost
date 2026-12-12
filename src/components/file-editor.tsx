@@ -131,6 +131,7 @@ export function FileEditor({ file, refresh, close, draftMemory }: { file: FileEn
           <div className="dialog-actions">
             <Button variant="outline" onClick={downloadDraft}>Download draft</Button>
             {conflict && <Button variant="outline" onClick={() => {
+              if (!window.confirm("Discard your unsaved draft and use the version on disk?")) return;
               setBase(conflict); setDraft(conflict.text); setConflict(null); setError("");
             }}>Use disk version</Button>}
             <Button variant="default" disabled={!dirty} onClick={() => void save()}>
