@@ -4,9 +4,29 @@ export interface UsageItem {
   name: string;
   kind: FileKind;
   size: number;
+  /** Absolute path for results that can come from multiple folders. */
+  path?: string;
+  readOnly?: boolean;
   excluded?: boolean;
   isSymlink?: boolean;
   deletionIdentity?: string;
+}
+
+export interface UsageType {
+  kind: FileKind;
+  size: number;
+  count: number;
+}
+
+export interface UsageOverview {
+  largest: UsageItem[];
+  types: UsageType[];
+  fileCount: number;
+  counted: number;
+  excluded: number;
+  capacity?: number;
+  free?: number;
+  branch?: string;
 }
 
 export interface UsageCursor {
@@ -18,6 +38,9 @@ export interface UsageCursor {
 export interface UsageFolder {
   path: string;
   items: UsageItem[];
+  /** Fixed chart sample independent of the current list cursor. */
+  leaders?: UsageItem[];
+  overview?: UsageOverview;
   size: number;
   skipped: number;
   linkLimit?: boolean;

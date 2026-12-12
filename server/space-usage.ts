@@ -10,6 +10,7 @@ import {
   errorMessage,
   mountId,
   readMounts,
+  within,
 } from "./filesystem.js";
 import type { AppLock } from "./auth.js";
 import type {
@@ -17,9 +18,13 @@ import type {
   UsageEvent,
   UsageFolder,
   UsageItem,
+  UsageOverview,
+  UsageType,
 } from "../shared/space-usage.js";
 
 const PAGE_SIZE = 4096;
+const MAP_ITEMS = 60;
+const LARGEST_FILES = 500;
 const MAX_FOLDERS = 32768;
 const MAX_LINKS = 65536;
 const MAX_DETAIL_ITEMS = 16384;
@@ -80,6 +85,7 @@ const scanIO = new ScanIO();
 // Keep a sorted window even for a directory with millions of immediate files.
 class Page {
   items: UsageItem[] = [];
+  private leaders: UsageItem[] = [];
   count = 0;
   eligible = 0;
   constructor(private cursor?: UsageCursor) {}
@@ -92,6 +98,10 @@ class Page {
   }
   add(item: UsageItem) {
     this.count++;
+    if (item.size > 0) {
+      this.leaders.push(item);
+      if (this.leaders.length >= MAP_ITEMS * 2) this.leaders = this.leaders.sort(compare).slice(0, MAP_ITEMS);
+    }
     if (this.cursor) {
       const order = compare(item, this.cursor);
       if (this.cursor.direction === "before" ? order >= 0 : order <= 0) return;
@@ -110,8 +120,45 @@ class Page {
       path: folder,
       ...total,
       items: [...this.items],
+      leaders: this.leaders.sort(compare).slice(0, MAP_ITEMS),
       start,
       count: this.count,
+    };
+  }
+}
+
+// Collected on the initial walk only. Reading a different list page must
+// neither count files twice nor grow the ranking with the size of the tree.
+class Overview {
+  private largest: UsageItem[] = [];
+  private types = new Map<UsageItem["kind"], UsageType>();
+  private fileCount = 0;
+  counted = 0;
+  excluded = 0;
+  branch?: string;
+  capacity?: number;
+  free?: number;
+
+  private trim() {
+    this.largest.sort((a, b) => compare(a, b) || a.path!.localeCompare(b.path!));
+    this.largest.length = Math.min(this.largest.length, LARGEST_FILES);
+  }
+  add(item: UsageItem) {
+    this.fileCount++;
+    const entry = this.types.get(item.kind) ?? { kind: item.kind, count: 0, size: 0 };
+    entry.count++;
+    entry.size += item.size;
+    this.types.set(item.kind, entry);
+    this.largest.push(item);
+    if (this.largest.length >= LARGEST_FILES * 2) this.trim();
+  }
+  snapshot(final: boolean): UsageOverview {
+    this.trim();
+    return {
+      largest: this.largest.slice(0, final ? LARGEST_FILES : 30),
+      types: [...this.types.values()].map(t => ({ ...t })).sort((a,b) => b.size - a.size),
+      fileCount: this.fileCount, counted: this.counted, excluded: this.excluded,
+      capacity: this.capacity, free: this.free, branch: final ? undefined : this.branch,
     };
   }
 }
@@ -184,9 +231,10 @@ export class SpaceUsageScan {
     if (systemPath.test(folder))
       throw new FileError("System interfaces cannot be scanned.");
     const io = <T>(task: () => Promise<T>) => scanIO.run(task, signal);
-    const mounts = new Set(
-      (await io(() => readMounts(true))).map((entry) => entry.path),
-    );
+    const records = await io(() => readMounts(true));
+    const mounts = new Set(records.map((entry) => entry.path));
+    const mountReadOnly = records.find(m => within(m.path, folder))?.ro;
+    const overview = folder === this.root && !cursor ? new Overview() : undefined;
     signal.throwIfAborted();
     // Check the mount table before touching a mountpoint (including bind mounts
     // and unavailable network shares). The selected root is the sole exception.
@@ -208,6 +256,13 @@ export class SpaceUsageScan {
     }
     signal.throwIfAborted();
     const page = new Page(cursor);
+    const finish = (total: Total, final: boolean): UsageFolder => {
+      const result = page.finish(folder, total);
+      if (!final) result.items = result.items.slice(0, 150);
+      if (overview) result.overview = overview.snapshot(final);
+      return result;
+    };
+    let rootSnapshot: (() => UsageFolder) | undefined;
     let scanned = 0;
     const walk = async (
       location: string,
@@ -232,8 +287,16 @@ export class SpaceUsageScan {
           this.device = stat.dev;
         }
         await io(() => fs.access(fdPath, constants.R_OK | constants.X_OK));
+        if (overview && collect) {
+          const volume = await io(() => fs.statfs(fdPath)).catch(() => null);
+          if (volume && volume.blocks > 0) {
+            overview.capacity = volume.blocks * volume.bsize;
+            overview.free = volume.bavail * volume.bsize;
+          }
+        }
+        const readOnly = mountReadOnly || !await io(() => fs.access(fdPath, constants.W_OK)).then(() => true, () => false);
         signal.throwIfAborted();
-        const cached = collect && this.details.get(location);
+        const cached = collect && !overview && this.details.get(location);
         if (cached) {
           for (const item of cached.items) page.add(item);
           return {
@@ -243,7 +306,8 @@ export class SpaceUsageScan {
           };
         }
         const total: Total = { size: 0, skipped: 0 };
-        const snapshot = () => page.finish(folder, total);
+        const snapshot = () => finish(total, false);
+        if (collect) rootSnapshot = snapshot;
         let detail: UsageItem[] | null = [];
         const record = (
           name: string,
@@ -257,6 +321,7 @@ export class SpaceUsageScan {
             name,
             kind: classify(name, directory).kind,
             size,
+            readOnly: readOnly || within(path.join(location, name), this.files.dataDir),
             ...flags,
           };
           if (collect) {
@@ -298,6 +363,7 @@ export class SpaceUsageScan {
             const child = batch[index];
             const result = results.shift()!;
             progress(++scanned);
+            if (!collect && rootSnapshot) partial?.(rootSnapshot);
             signal.throwIfAborted();
             if (result.status === "rejected") {
               total.skipped++;
@@ -305,6 +371,7 @@ export class SpaceUsageScan {
             }
             if (result.value.state === "ignored") continue;
             if (result.value.state === "excluded") {
+              if (overview) overview.excluded++;
               record(child.name, result.value.directory, 0, { excluded: true });
               continue;
             }
@@ -316,7 +383,8 @@ export class SpaceUsageScan {
               const { stat } = result.value;
               let size: number;
               if (stat.isDirectory()) {
-                let childTotal =
+                if (overview) overview.branch = childPath;
+                let childTotal = overview ? undefined :
                   this.totals.get(childPath) ?? this.details.get(childPath);
                 if (!childTotal) {
                   // A subtree can take long enough for later siblings to change.
@@ -325,6 +393,7 @@ export class SpaceUsageScan {
                   // if it fails, so accounting uses fresh stats and access checks.
                   results.length = 0;
                   childTotal = await walk(childPath, source, false);
+                  if (overview) overview.branch = location;
                   signal.throwIfAborted();
                   if (this.totals.size >= MAX_FOLDERS)
                     this.totals.delete(this.totals.keys().next().value!);
@@ -335,6 +404,13 @@ export class SpaceUsageScan {
                 size = childTotal.size;
               } else {
                 size = this.allocated(stat, childPath, total);
+                if (overview) {
+                  overview.counted += size;
+                  if (stat.isFile()) overview.add({
+                    name: child.name, path: childPath, size, readOnly,
+                    kind: classify(child.name, false).kind, deletionIdentity: deletionIdentity(stat),
+                  });
+                }
               }
               total.size += size;
               record(
@@ -362,6 +438,7 @@ export class SpaceUsageScan {
             batch.push(child);
             if (batch.length === METADATA_BATCH_SIZE) {
               await consume(batch);
+              if (rootSnapshot) partial?.(rootSnapshot);
               batch = [];
             }
           }
@@ -390,7 +467,7 @@ export class SpaceUsageScan {
     const total = await walk(folder, folder, true);
     signal.throwIfAborted();
     progress(scanned);
-    return page.finish(folder, total);
+    return finish(total, true);
   }
 }
 

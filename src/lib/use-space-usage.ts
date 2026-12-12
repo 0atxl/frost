@@ -9,6 +9,7 @@ export interface UsageView {
   scanning: boolean;
   folder?: UsageFolder;
   error?: string;
+  stale?: boolean;
 }
 
 interface Session {
@@ -17,6 +18,7 @@ interface Session {
   path: string;
   lifetime: AbortController;
   request?: AbortController;
+  overview?: UsageFolder["overview"];
   cached: Map<string, UsageFolder>;
   ready: boolean;
   revision: number;
@@ -49,12 +51,12 @@ export function useSpaceUsage() {
       s.request = start ? undefined : controller;
       const revision = ++s.revision;
       const cached = !cursor && s.cached.get(path);
-      setView({
-        root: s.root,
-        path,
-        scanned: 0,
-        scanning: !cached,
-        folder: cached || undefined,
+      setView(previous => {
+        const stale = !!(start && returnTo && previous?.folder && previous.root === s.root);
+        return {
+          root: s.root, path, stale, scanned: 0, scanning: !cached,
+          folder: cached || (stale ? previous?.folder : undefined),
+        };
       });
       if (cached) return;
       const signal = controller.signal;
@@ -64,7 +66,10 @@ export function useSpaceUsage() {
         .spaceUsage({ id: s.id, path, start, cursor }, signal, (event) => {
           if (!current()) return;
           if (event.type === "folder") {
-            if (start) s.ready = true;
+            if (start) {
+              s.ready = true;
+              s.overview = event.folder.overview;
+            } else if (path === s.root) event.folder.overview = s.overview;
             if (!cursor) {
               // Keep at most four first pages for breadcrumb navigation.
               if (s.cached.size >= 4)
@@ -77,13 +82,13 @@ export function useSpaceUsage() {
             }
             setView((v) =>
               current() && v && v.path === path
-                ? { ...v, folder: event.folder, scanning: false }
+                ? { ...v, folder: event.folder, scanning: false, stale: false }
                 : v,
             );
           } else if (event.type === "partial" && start) {
             setView((v) =>
               current() && v && v.path === path
-                ? { ...v, folder: event.folder, scanned: event.scanned }
+                ? { ...v, folder: v.stale ? v.folder : event.folder, scanned: event.scanned }
                 : v,
             );
           } else if (event.type === "progress") {
@@ -144,5 +149,9 @@ export function useSpaceUsage() {
     // page nor a breadcrumb click may start a second walk before that result.
     if (session.current?.ready) read(session.current, path, false, cursor);
   }
-  return { view, open, show, close, rescan };
+  function refresh() {
+    const s = session.current;
+    if (s) open(s.root, s.path);
+  }
+  return { view, open, show, close, rescan, refresh };
 }

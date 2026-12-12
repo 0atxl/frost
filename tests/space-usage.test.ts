@@ -34,7 +34,10 @@ test("space usage attributes allocated blocks once across siblings and retains t
   const allocated = async (file: string) => (await fs.lstat(file)).blocks * 512;
   assert.equal(usage.skipped, 0);
   const sizes = usage.items.map((entry) => entry.size);
-  assert.deepEqual(sizes, [...sizes].sort((left, right) => right - left));
+  assert.deepEqual(
+    sizes,
+    [...sizes].sort((left, right) => right - left),
+  );
   assert.deepEqual(usage.items.map((entry) => entry.name).sort(), [
     ".sparse",
     "a",
@@ -67,4 +70,55 @@ test("space usage attributes allocated blocks once across siblings and retains t
     fresh.folder(root, undefined, canceled.signal, () => canceled.abort()),
     { name: "AbortError" },
   );
+});
+
+test("the first walk finds nested files early, ranks by allocation and keeps bounded results", async (t) => {
+  const temp = await fs.mkdtemp(path.join(os.tmpdir(), "frost-ranking-"));
+  t.after(() => fs.rm(temp, { recursive: true, force: true }));
+  const root = path.join(temp, "files");
+  const branch = path.join(root, "project", "media");
+  await fs.mkdir(branch, { recursive: true });
+  const files = new FileSystem(root, path.join(temp, "state"));
+  await files.initialize();
+  const recording = path.join(branch, "session.mp4");
+  await fs.writeFile(recording, Buffer.alloc(1024 * 128, 7));
+  await fs.writeFile(path.join(branch, "notes.txt"), "hi");
+  for (let i = 0; i < 505; i++)
+    await fs.writeFile(path.join(branch, i + ".txt"), "");
+  let early = false;
+  const scan = new SpaceUsageScan(files, root);
+  const signal = new AbortController().signal;
+  const result = await scan.folder(
+    root,
+    undefined,
+    signal,
+    () => {},
+    (snapshot) => {
+      if (early) return;
+      const partial = snapshot();
+      early = !partial.items.length && !!partial.overview?.largest.length;
+    },
+  );
+  assert.ok(early);
+  const summary = result.overview!;
+  assert.equal(summary.fileCount, 507);
+  assert.equal(summary.largest.length, 500);
+  assert.equal(summary.largest[0].path, recording);
+  assert.equal(summary.counted, result.size);
+  assert.equal(summary.types.find((t) => t.kind === "text")?.count, 506);
+  assert.equal(
+    summary.types.find((t) => t.kind === "video")?.size,
+    (await fs.stat(recording)).blocks * 512,
+  );
+  const first = await scan.folder(branch, undefined, signal, () => {});
+  const { name, size } = first.items[0];
+  const page = await scan.folder(
+    branch,
+    { name, size, direction: "after" },
+    signal,
+    () => {},
+  );
+  assert.equal(page.start, 1);
+  assert.deepEqual(first.leaders, page.leaders);
+  assert.equal(page.overview, undefined);
 });
